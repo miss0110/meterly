@@ -170,6 +170,16 @@ fn check_app_location(handle: &AppHandle) {
 
 /// Toggle the popover window: hide when visible, otherwise position it near
 /// the tray icon and show it.
+/// Last tray icon rect in physical pixels (x, y, w, h), from tray events —
+/// our own fallback for placing the popover.
+static TRAY_RECT: std::sync::Mutex<Option<(f64, f64, f64, f64)>> = std::sync::Mutex::new(None);
+
+fn remember_tray_rect(rect: &tauri::Rect, scale: f64) {
+    let p = rect.position.to_physical::<f64>(scale);
+    let s = rect.size.to_physical::<f64>(scale);
+    *TRAY_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.x, p.y, s.width, s.height));
+}
+
 fn toggle_popover(app: &AppHandle) {
     let Some(popover) = app.get_webview_window("popover") else {
         return;
@@ -177,10 +187,41 @@ fn toggle_popover(app: &AppHandle) {
     if popover.is_visible().unwrap_or(false) {
         let _ = popover.hide();
     } else {
-        let _ = popover.move_window(Position::TrayCenter);
+        place_popover(&popover);
         let _ = popover.show();
         let _ = popover.set_focus();
     }
+}
+
+/// Put the popover under the tray icon. The positioner plugin unwraps
+/// `current_monitor()`, which is `None` when the hidden popover was last left
+/// on a display that is gone or rearranged — a panic on the main thread, which
+/// tao re-raises out of the event loop and the whole app exits (101). Guard it
+/// and fall back to placing it from the tray rect ourselves.
+fn place_popover(popover: &tauri::WebviewWindow) {
+    let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        popover.move_window(Position::TrayCenter).is_ok()
+    }))
+    .unwrap_or(false);
+    if placed {
+        return;
+    }
+    logging::warn("popover: positioner failed — using fallback placement");
+    let Some((x, y, w, h)) = *TRAY_RECT.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let (pw, _ph) = popover
+        .outer_size()
+        .map(|s| (s.width as f64, s.height as f64))
+        .unwrap_or((840.0, 1200.0));
+    let mut px = x + w / 2.0 - pw / 2.0;
+    let py = y + h;
+    if let Ok(Some(m)) = popover.monitor_from_point(x + w / 2.0, y + h / 2.0) {
+        let left = m.position().x as f64;
+        let right = left + m.size().width as f64;
+        px = px.clamp(left, (right - pw).max(left));
+    }
+    let _ = popover.set_position(tauri::PhysicalPosition::new(px as i32, py as i32));
 }
 
 /// Check for updates and drive the user through it with dialogs. `manual` =
@@ -294,6 +335,7 @@ pub(crate) fn check_updates(handle: AppHandle, manual: bool) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::install_panic_hook();
     tauri::Builder::default()
         // Must be the first plugin. A second launch (Spotlight, Dock, Finder)
         // hands off to the running instance and just toggles its popover.
@@ -412,6 +454,17 @@ pub fn run() {
                     // Feed tray events to the positioner plugin so
                     // Position::TrayCenter knows where the tray icon is.
                     tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
+                    if let TrayIconEvent::Click { rect, .. }
+                    | TrayIconEvent::Enter { rect, .. }
+                    | TrayIconEvent::Move { rect, .. } = &event
+                    {
+                        let scale = tray
+                            .app_handle()
+                            .get_webview_window("popover")
+                            .and_then(|w| w.scale_factor().ok())
+                            .unwrap_or(1.0);
+                        remember_tray_rect(rect, scale);
+                    }
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,

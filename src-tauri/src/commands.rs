@@ -7,54 +7,56 @@ use crate::scheduler::{
     SessionUsage, Summary,
 };
 
-#[tauri::command]
-pub fn get_summary(state: State<'_, AppState>) -> Summary {
+// Data commands run on the async pool, not the main thread (`async`): they
+// wait on the engine lock (held for seconds during a refresh) and do real
+// work, and a panic in a main-thread command takes the whole app down.
+
+#[tauri::command(async)]
+pub fn get_summary(app: AppHandle) -> Summary {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.summary()
 }
 
 /// Per-device today usage for the combined ("전체 N대") view. Reads the sync
 /// folder; returns only the current device when sync is off.
-#[tauri::command]
-pub fn get_devices(state: State<'_, AppState>) -> DevicesData {
+#[tauri::command(async)]
+pub fn get_devices(app: AppHandle) -> DevicesData {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.get_devices()
 }
 
-#[tauri::command]
-pub fn get_dashboard(
-    state: State<'_, AppState>,
-    range: String,
-    scope: Option<String>,
-) -> DashboardData {
+#[tauri::command(async)]
+pub fn get_dashboard(app: AppHandle, range: String, scope: Option<String>) -> DashboardData {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.dashboard(&range, scope.as_deref().unwrap_or("local"))
 }
 
 /// Weekday×hour heatmap; `source` = "claude_code" | "codex" narrows to one
 /// tool, omitted/other = both.
-#[tauri::command]
-pub fn get_heatmap(state: State<'_, AppState>, source: Option<String>) -> Vec<HeatmapCell> {
+#[tauri::command(async)]
+pub fn get_heatmap(app: AppHandle, source: Option<String>) -> Vec<HeatmapCell> {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.heatmap(source.as_deref())
 }
 
 /// Waste-pattern insights (big contexts, idle cache rebuilds) over the last
 /// `days` (default 7 = the session-detail retention). This device only.
-#[tauri::command]
-pub fn get_insights(state: State<'_, AppState>, days: Option<i64>) -> Insights {
+#[tauri::command(async)]
+pub fn get_insights(app: AppHandle, days: Option<i64>) -> Insights {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.insights(days.unwrap_or(7))
 }
 
 /// Most expensive sessions of a local day (`day` = YYYY-MM-DD, default today),
 /// highest cost first. This device only.
-#[tauri::command]
-pub fn get_sessions(
-    state: State<'_, AppState>,
-    day: Option<String>,
-    limit: Option<usize>,
-) -> Vec<SessionUsage> {
+#[tauri::command(async)]
+pub fn get_sessions(app: AppHandle, day: Option<String>, limit: Option<usize>) -> Vec<SessionUsage> {
+    let state = app.state::<AppState>();
     let date = day
         .as_deref()
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
@@ -65,12 +67,9 @@ pub fn get_sessions(
 
 /// Export aggregate rows for a range to ~/Downloads (csv|json). Returns the
 /// written file path.
-#[tauri::command]
-pub fn export_data(
-    state: State<'_, AppState>,
-    range: String,
-    format: String,
-) -> Result<String, String> {
+#[tauri::command(async)]
+pub fn export_data(app: AppHandle, range: String, format: String) -> Result<String, String> {
+    let state = app.state::<AppState>();
     let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     engine.export(&range, &format)
 }

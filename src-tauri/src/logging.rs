@@ -86,6 +86,39 @@ pub fn error(msg: &str) {
     write(Level::Error, msg);
 }
 
+/// Log every panic (thread, location, message) to the daily file before the
+/// default hook runs. A bundled app's stderr goes nowhere, so without this a
+/// main-thread panic just ends the process with exit 101 and no trace — what
+/// happened on 2026-10-20 (no crash report either: 101 is an exit, not a
+/// signal). Writes without the global lock in case the panic happened while
+/// holding it.
+pub fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>").to_string();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "?".into());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic>".into());
+        let line = format!(
+            "{} [PANIC] thread '{name}' at {loc}: {msg}\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let _ = fs::create_dir_all(log_dir());
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(today_file()) {
+            let _ = f.write_all(line.as_bytes());
+        }
+        default(info);
+    }));
+}
+
 /// Delete log files older than the retention window. Filenames not matching
 /// `meterly-YYYY-MM-DD.log` are left untouched.
 pub fn prune() {

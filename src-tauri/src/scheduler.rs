@@ -1486,7 +1486,13 @@ fn apply_tray_title(app: &AppHandle, info: &TrayInfo) {
     // it there tripped BoardServices' `assertBarrierOnQueue` on macOS Tahoe and
     // killed the app with SIGTRAP (DiagnosticReports 2026-09-18 22:15 / 22:22).
     let app = app.clone();
-    let _ = app.clone().run_on_main_thread(move || apply_tray_title_on_main(&app, title));
+    let _ = app.clone().run_on_main_thread(move || {
+        // A panic here is on the main thread, where tao re-raises it and the
+        // app exits — skip one tray refresh instead (the hook logs it).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_tray_title_on_main(&app, title)
+        }));
+    });
 }
 
 /// Main-thread half of [`apply_tray_title`]: look the tray up and mutate it.
