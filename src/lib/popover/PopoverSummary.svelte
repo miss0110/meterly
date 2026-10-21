@@ -76,6 +76,25 @@
     queueMicrotask(reportHeight);
   });
 
+  // Gauge provenance + freshness: where the % came from and how old it is,
+  // so a stale reading (CLI signed out, app-server down) is visible.
+  const ORIGIN_LABEL: Record<string, string> = {
+    usage: "Claude /usage",
+    live: "Codex 서버",
+  };
+  const STALE_MINUTES = 30;
+  function asOf(src: SourceSummary): { text: string; title: string; stale: boolean } | null {
+    if (!src.limits_origin || !src.limits_as_of || !ORIGIN_LABEL[src.limits_origin]) return null;
+    const at = new Date(src.limits_as_of);
+    const mins = Math.floor((now - at.getTime()) / 60_000);
+    const age = mins < 1 ? "방금" : mins < 60 ? `${mins}분 전` : `${Math.floor(mins / 60)}시간 전`;
+    return {
+      text: `${ORIGIN_LABEL[src.limits_origin]} · ${age}`,
+      title: `${ORIGIN_LABEL[src.limits_origin]}에서 ${formatClock(at)}에 읽은 값`,
+      stale: mins >= STALE_MINUTES,
+    };
+  }
+
   function loadDevices() {
     getDevices()
       .then((d) => (devices = d))
@@ -446,7 +465,13 @@
               {@const uv = usageView(s.rate_limit, s.id)}
               {#if uv}
                 <div class="usage">
-                  <span class="lim-head"><b class="badge live">{uv.badge}</b></span>
+                  <span class="lim-head"
+                    ><b class="badge live">{uv.badge}</b>{#if asOf(s)}{@const a = asOf(s)!}<span
+                        class="as-of"
+                        class:stale={a.stale}
+                        title={a.title}>{a.text}</span
+                      >{/if}</span
+                  >
                   {#each uv.rows as r}
                     {@const shown = pctMode === "remaining" ? Math.max(0, 100 - r.percent) : r.percent}
                     <!-- warn/crit always key on USED percent, whatever is shown. -->
@@ -758,7 +783,17 @@
     gap: 0.35rem;
   }
   .lim-head {
-    display: block;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+  .as-of {
+    font-size: 0.66rem;
+    opacity: 0.6;
+  }
+  .as-of.stale {
+    opacity: 1;
+    color: #d68a00;
   }
   .badge {
     display: inline-flex;

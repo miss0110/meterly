@@ -7,12 +7,14 @@
     getHeatmap,
     getSessions,
     getInsights,
+    getQuotaHistory,
     exportData,
     onUsageUpdated,
     type DashboardData,
     type HeatmapCell,
     type SessionUsage,
     type Insights,
+    type QuotaSeries,
     type SourceId,
     type TokenBreakdown,
     type Range,
@@ -33,6 +35,8 @@
     renderModelChart,
     renderModelTrendChart,
     renderWeekCompareChart,
+    renderQuotaChart,
+    elapsedLabel,
     theme,
     SOURCE_LABELS,
   } from "./charts";
@@ -64,6 +68,11 @@
   let modelCanvas: HTMLCanvasElement;
   let modelTrendCanvas: HTMLCanvasElement;
   let weekCanvas: HTMLCanvasElement;
+  let quotaCanvas: HTMLCanvasElement;
+  // 한도 기록: every gauge's readings over time; one gauge shown at a time.
+  let quota = $state<QuotaSeries[]>([]);
+  let quotaKey = $state<string | null>(null);
+  const quotaShown = $derived(quota.find((q) => q.key === quotaKey) ?? quota[0] ?? null);
 
   const t = theme();
 
@@ -94,6 +103,51 @@
     } catch (e) {
       console.error("insights failed", e);
     }
+    try {
+      quota = await getQuotaHistory();
+      drawQuota();
+    } catch (e) {
+      console.error("quota history failed", e);
+    }
+  }
+
+  function drawQuota() {
+    if (quotaShown && quotaCanvas) renderQuotaChart(quotaCanvas, quotaShown);
+  }
+
+  function selectQuota(key: string) {
+    quotaKey = key;
+    drawQuota();
+  }
+
+  /** used % of a past window at `x` hours in (its last reading if it ended sooner). */
+  function quotaAt(points: [number, number][], x: number): number {
+    let y = 0;
+    for (const [px, py] of points) {
+      if (px > x) break;
+      y = py;
+    }
+    return y;
+  }
+
+  /** "지금 vs 고른 속도 vs 지난 창 같은 시점" caption for the shown gauge. */
+  function quotaCaption(q: QuotaSeries) {
+    const cur = q.periods.find((p) => p.current);
+    if (!cur || !cur.points.length) return null;
+    const opened = new Date(cur.resets_at).getTime() - q.length_hours * 3_600_000;
+    const x = Math.min(q.length_hours, (Date.now() - opened) / 3_600_000);
+    const now = cur.points[cur.points.length - 1][1];
+    const past = q.periods.filter((p) => !p.current && p.points.length);
+    const avg = past.length
+      ? past.reduce((sum, p) => sum + quotaAt(p.points, x), 0) / past.length
+      : null;
+    return {
+      elapsed: elapsedLabel(x, q.length_hours),
+      now: Math.round(now),
+      even: Math.round((x / q.length_hours) * 100),
+      pastCount: past.length,
+      avg: avg === null ? null : Math.round(avg),
+    };
   }
 
   const ADVICE: Record<string, { label: string; tip: string }> = {
@@ -673,6 +727,41 @@
     </div>
   </section>
 
+  <section class="panel">
+    <div class="panel-head">
+      <h2>한도 기록 <span class="muted">이번 창 vs 지난 창, 이 기기</span></h2>
+      {#if quota.length > 1}
+        <div class="seg mini" role="tablist" aria-label="한도 선택">
+          {#each quota as q (q.key)}
+            <button
+              role="tab"
+              aria-selected={quotaShown?.key === q.key}
+              class:active={quotaShown?.key === q.key}
+              style={`--seg-accent:${t.sources[q.source]}`}
+              onclick={() => selectQuota(q.key)}
+            >
+              {SOURCE_LABELS[q.source]} {q.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <div class="chart-wrap" class:hidden={!quotaShown}><canvas bind:this={quotaCanvas}></canvas></div>
+    {#if !quotaShown}
+      <p class="muted">아직 기록이 없습니다. 한도 값을 읽을 때마다 쌓입니다.</p>
+    {:else}
+      {@const c = quotaCaption(quotaShown)}
+      {#if c}
+        <p class="insight">
+          {c.elapsed} 경과, 지금 <b>{c.now}%</b> · 고른 속도라면 {c.even}%
+          {#if c.avg !== null}
+            · 지난 {c.pastCount}번 창 같은 시점 평균 <b>{c.avg}%</b>
+          {/if}
+        </p>
+      {/if}
+    {/if}
+  </section>
+
   {#snippet heatmapPanel()}
     <div class="panel">
       <div class="panel-head">
@@ -749,6 +838,9 @@
 </div>
 
 <style>
+  .chart-wrap.hidden {
+    display: none;
+  }
   /* ---------- Shell ---------- */
   .dashboard {
     padding: 1.15rem 1.4rem 1.25rem;

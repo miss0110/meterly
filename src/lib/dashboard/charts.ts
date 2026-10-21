@@ -8,15 +8,28 @@ import {
   Chart,
   BarController,
   BarElement,
+  LineController,
+  LineElement,
+  PointElement,
   CategoryScale,
   LinearScale,
   Legend,
   Tooltip,
 } from "chart.js";
-import type { DashboardData, SourceId, WeekCompare } from "../ipc";
+import type { DashboardData, QuotaSeries, SourceId, WeekCompare } from "../ipc";
 import { formatTokens } from "../format";
 
-Chart.register(BarController, BarElement, CategoryScale, LinearScale, Legend, Tooltip);
+Chart.register(
+  BarController,
+  BarElement,
+  LineController,
+  LineElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Legend,
+  Tooltip,
+);
 
 // ---- theme (light/dark selected, not flipped) ----
 
@@ -346,5 +359,105 @@ export function renderWeekCompareChart(canvas: HTMLCanvasElement, w: WeekCompare
       ],
     },
     options,
+  });
+}
+
+/** Elapsed-time axis label: days for weekly windows, hours for short ones. */
+export function elapsedLabel(hours: number, lengthHours: number): string {
+  if (lengthHours > 24) return `${Math.round((hours / 24) * 10) / 10}일`;
+  return `${Math.round(hours * 10) / 10}시간`;
+}
+
+/** 한도 기록: this window's used % over elapsed time (accent), the last few
+ * windows (muted, fading with age), and the even-pace diagonal (dashed). */
+export function renderQuotaChart(canvas: HTMLCanvasElement, s: QuotaSeries): void {
+  const t = theme();
+  const accent = t.sources[s.source] ?? t.other;
+  const pts = (p: [number, number][]) => p.map(([x, y]) => ({ x, y }));
+  const datasets: any[] = [];
+  s.periods.forEach((p, i) => {
+    const past = !p.current;
+    const age = p.current ? 0 : i;
+    datasets.push({
+      label: p.current ? "이번 창" : `${age}번 전`,
+      data: pts(p.points),
+      borderColor: past ? `rgba(138, 137, 131, ${Math.max(0.2, 0.6 - age * 0.1)})` : accent,
+      borderWidth: past ? 1.5 : 2.5,
+      pointRadius: 0,
+      pointHitRadius: 6,
+      stepped: false,
+      order: past ? 2 : 1,
+    });
+  });
+  datasets.push({
+    label: "고른 속도",
+    data: [
+      { x: 0, y: 0 },
+      { x: s.length_hours, y: 100 },
+    ],
+    borderColor: t.grid,
+    borderDash: [5, 5],
+    borderWidth: 1.5,
+    pointRadius: 0,
+    order: 3,
+  });
+  const fmtX = (v: number) => elapsedLabel(v, s.length_hours);
+  replaceChart(canvas, {
+    type: "line",
+    data: { datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      parsing: false,
+      animation: false,
+      scales: {
+        x: {
+          type: "linear",
+          min: 0,
+          max: s.length_hours,
+          grid: { display: false },
+          border: { display: false },
+          ticks: {
+            color: t.text,
+            font: { size: 10 },
+            stepSize: s.length_hours > 24 ? 24 : 1,
+            callback: (v: any) => fmtX(Number(v)),
+          },
+        },
+        y: {
+          min: 0,
+          max: 100,
+          grid: { color: t.grid },
+          border: { display: false },
+          ticks: { color: t.text, font: { size: 10 }, stepSize: 25, callback: (v: any) => `${v}%` },
+        },
+      },
+      plugins: {
+        legend: {
+          position: "top" as const,
+          align: "end" as const,
+          labels: {
+            color: t.text,
+            usePointStyle: true,
+            pointStyle: "line" as const,
+            boxWidth: 14,
+            font: { size: 10 },
+          },
+        },
+        tooltip: {
+          backgroundColor: t.surface,
+          titleColor: t.text,
+          bodyColor: t.text,
+          borderColor: t.grid,
+          borderWidth: 1,
+          cornerRadius: 10,
+          padding: 10,
+          callbacks: {
+            title: (items: any[]) => (items[0] ? `${fmtX(items[0].parsed.x)} 경과` : ""),
+            label: (ctx: any) => `${ctx.dataset.label}: ${Math.round(ctx.parsed.y)}%`,
+          },
+        },
+      },
+    },
   });
 }

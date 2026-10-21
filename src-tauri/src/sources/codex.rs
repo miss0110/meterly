@@ -43,11 +43,25 @@ struct RateLimitSnapshot {
     secondary_resets_at: Option<DateTime<Utc>>,
 }
 
+impl RateLimitSnapshot {
+    fn status(&self) -> RateLimitStatus {
+        RateLimitStatus::Measured {
+            primary_used_percent: self.primary_used_percent,
+            secondary_used_percent: self.secondary_used_percent,
+            window_minutes: self.window_minutes,
+            resets_at: self.resets_at,
+            secondary_resets_at: self.secondary_resets_at,
+        }
+    }
+}
+
 pub struct CodexSource {
     root: PathBuf,
     /// Health of the most recent `scan` (Ok before the first scan).
     last_health: SourceHealth,
     latest_rate_limits: Option<RateLimitSnapshot>,
+    /// Timestamped snapshots read during the current scan (quota history).
+    rate_samples: Vec<(DateTime<Utc>, RateLimitStatus)>,
 }
 
 /// Raw record envelope — unknown fields ignored by serde.
@@ -118,6 +132,7 @@ impl CodexSource {
             root,
             last_health: SourceHealth::Ok,
             latest_rate_limits: None,
+            rate_samples: Vec::new(),
         }
     }
 
@@ -320,48 +335,48 @@ impl CodexSource {
     }
 
     /// Keep the newest rate_limits snapshot (record timestamps win; a
-    /// timestampless snapshot only fills an empty slot).
+    /// timestampless snapshot only fills an empty slot). Timestamped ones are
+    /// also collected for the quota history.
     fn absorb_rate_limits(&mut self, raw: &serde_json::Value, ts: Option<&str>) {
-        let Ok(parsed) = serde_json::from_value::<RawRateLimits>(raw.clone()) else {
+        let Some(snap) = parse_rate_limits(raw, ts) else {
             return;
         };
-        let Some(primary) = parsed.primary else {
-            return; // minimal usable shape requires primary (T1 (c))
-        };
-        let (Some(used), Some(window), Some(resets)) = (
-            primary.used_percent,
-            primary.window_minutes,
-            primary.resets_at,
-        ) else {
-            return;
-        };
-        let Some(resets_at) = Utc.timestamp_opt(resets, 0).single() else {
-            return;
-        };
-        let at = ts
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.with_timezone(&Utc));
-        let newer = match (&self.latest_rate_limits, at) {
+        if let Some(at) = snap.at {
+            self.rate_samples.push((at, snap.status()));
+        }
+        let newer = match (&self.latest_rate_limits, snap.at) {
             (None, _) => true,
             (Some(cur), Some(new_at)) => cur.at.map_or(true, |cur_at| new_at >= cur_at),
             (Some(_), None) => false,
         };
         if newer {
-            let secondary = parsed.secondary;
-            let secondary_resets_at = secondary
-                .as_ref()
-                .and_then(|s| s.resets_at)
-                .and_then(|r| Utc.timestamp_opt(r, 0).single());
-            self.latest_rate_limits = Some(RateLimitSnapshot {
-                at,
-                primary_used_percent: used,
-                secondary_used_percent: secondary.and_then(|s| s.used_percent),
-                window_minutes: window,
-                resets_at,
-                secondary_resets_at,
-            });
+            self.latest_rate_limits = Some(snap);
         }
     }
+}
+
+/// Parse one `payload.rate_limits` object (T1 (c): primary is required).
+fn parse_rate_limits(raw: &serde_json::Value, ts: Option<&str>) -> Option<RateLimitSnapshot> {
+    let parsed = serde_json::from_value::<RawRateLimits>(raw.clone()).ok()?;
+    let primary = parsed.primary?;
+    let (used, window, resets) = (primary.used_percent?, primary.window_minutes?, primary.resets_at?);
+    let resets_at = Utc.timestamp_opt(resets, 0).single()?;
+    let at = ts
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc));
+    let secondary = parsed.secondary;
+    let secondary_resets_at = secondary
+        .as_ref()
+        .and_then(|s| s.resets_at)
+        .and_then(|r| Utc.timestamp_opt(r, 0).single());
+    Some(RateLimitSnapshot {
+        at,
+        primary_used_percent: used,
+        secondary_used_percent: secondary.and_then(|s| s.used_percent),
+        window_minutes: window,
+        resets_at,
+        secondary_resets_at,
+    })
 }
 
 impl UsageSource for CodexSource {
@@ -525,6 +540,7 @@ impl UsageSource for CodexSource {
             events,
             needs_rebuild,
             cursors: Some(new_cursors),
+            rate_samples: std::mem::take(&mut self.rate_samples),
         }
     }
 
@@ -534,15 +550,51 @@ impl UsageSource for CodexSource {
 
     fn rate_limit(&self, _recent: &RecentEvents) -> RateLimitStatus {
         match &self.latest_rate_limits {
-            Some(s) => RateLimitStatus::Measured {
-                primary_used_percent: s.primary_used_percent,
-                secondary_used_percent: s.secondary_used_percent,
-                window_minutes: s.window_minutes,
-                resets_at: s.resets_at,
-                secondary_resets_at: s.secondary_resets_at,
-            },
+            Some(s) => s.status(),
             None => RateLimitStatus::Unavailable,
         }
+    }
+
+    /// One-time quota-history backfill: every timestamped `rate_limits`
+    /// snapshot in logs written since `since`. Streams line by line and only
+    /// parses lines that mention rate_limits — some rollouts are ~1 GB.
+    fn rate_history_since(&self, since: DateTime<Utc>) -> Vec<(DateTime<Utc>, RateLimitStatus)> {
+        use std::io::BufRead;
+        let mut files = Vec::new();
+        let mut skipped = 0;
+        Self::list_tree(&self.root.join("sessions"), &mut files, &mut skipped);
+        Self::list_tree(&self.root.join("archived_sessions"), &mut files, &mut skipped);
+        let mut out = Vec::new();
+        for (_, path) in files {
+            let recent = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map(|t| DateTime::<Utc>::from(t) >= since)
+                .unwrap_or(false);
+            if !recent {
+                continue;
+            }
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                if !line.contains("\"rate_limits\"") {
+                    continue;
+                }
+                let Ok(record) = serde_json::from_str::<RawRecord>(&line) else {
+                    continue;
+                };
+                let Some(raw) = record.payload.as_ref().and_then(|p| p.get("rate_limits")) else {
+                    continue;
+                };
+                if let Some(snap) = parse_rate_limits(raw, record.timestamp.as_deref()) {
+                    if let Some(at) = snap.at.filter(|at| *at >= since) {
+                        out.push((at, snap.status()));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|(at, _)| *at);
+        out
     }
 }
 

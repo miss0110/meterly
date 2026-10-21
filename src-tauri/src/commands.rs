@@ -52,6 +52,14 @@ pub fn get_insights(app: AppHandle, days: Option<i64>) -> Insights {
     engine.insights(days.unwrap_or(7))
 }
 
+/// Plan-limit readings per gauge, grouped into windows (dashboard 한도 기록).
+#[tauri::command(async)]
+pub fn get_quota_history(app: AppHandle) -> Vec<crate::quota::QuotaSeries> {
+    let state = app.state::<AppState>();
+    let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    engine.quota_series()
+}
+
 /// Most expensive sessions of a local day (`day` = YYYY-MM-DD, default today),
 /// highest cost first. This device only.
 #[tauri::command(async)]

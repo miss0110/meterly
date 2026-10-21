@@ -167,16 +167,17 @@ pub fn reading_current(rl: &RateLimitStatus, now: DateTime<Utc>) -> bool {
 }
 
 /// Real Claude plan usage: the `~/.claude.json` cache first (no subprocess),
-/// then a `claude -p "/usage"` shell-out. Returns
+/// then a `claude -p "/usage"` shell-out, with when that reading was taken
+/// (Claude's own cache time on the fast path). Returns
 /// [`RateLimitStatus::Unavailable`] on total failure so the caller can fall
 /// back to the estimate.
-pub fn fetch() -> RateLimitStatus {
+pub fn fetch() -> (RateLimitStatus, Option<DateTime<Utc>>) {
     let now = Utc::now();
     if let Some((rl, fetched_at)) = cached_utilization() {
         let age_secs = fetched_at.map(|t| (now - t).num_seconds());
         let fresh_enough = age_secs.map_or(true, |a| a < CACHE_MAX_AGE_SECS);
         if reading_current(&rl, now) && fresh_enough {
-            return rl; // fast path: current cache, no subprocess needed
+            return (rl, fetched_at.or(Some(now))); // fast path: current cache, no subprocess needed
         }
         // Either a window (weekly or the 5-hour session) already rolled over,
         // or Claude hasn't rewritten the cache in a while. Both mean the
@@ -194,7 +195,7 @@ pub fn fetch() -> RateLimitStatus {
             "claude usage: `claude` binary not found (checked ~/.local/bin, \
              /opt/homebrew/bin, /usr/local/bin, /usr/bin; set METERLY_CLAUDE_BIN to override)",
         );
-        return RateLimitStatus::Unavailable;
+        return (RateLimitStatus::Unavailable, None);
     };
     // Run in a neutral temp cwd: a Finder-launched app inherits cwd `/`, and
     // we don't want `claude` treating the user's folders as a project (which
@@ -213,7 +214,7 @@ pub fn fetch() -> RateLimitStatus {
         Ok(c) => c,
         Err(err) => {
             crate::logging::warn(&format!("claude usage: failed to spawn claude: {err}"));
-            return RateLimitStatus::Unavailable;
+            return (RateLimitStatus::Unavailable, None);
         }
     };
 
@@ -232,11 +233,11 @@ pub fn fetch() -> RateLimitStatus {
                     crate::logging::warn(&format!(
                         "claude usage: `claude -p /usage` timed out after {TIMEOUT_SECS}s"
                     ));
-                    return RateLimitStatus::Unavailable;
+                    return (RateLimitStatus::Unavailable, None);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => return RateLimitStatus::Unavailable,
+            Err(_) => return (RateLimitStatus::Unavailable, None),
         }
     }
 
@@ -267,7 +268,7 @@ pub fn fetch() -> RateLimitStatus {
             if err.trim().is_empty() { "<empty>".into() } else { head(&err) },
         ));
     }
-    parsed
+    (parsed, Some(Utc::now()))
 }
 
 /// Pull the `N` out of a `… 42% used …` fragment (accepts decimals).

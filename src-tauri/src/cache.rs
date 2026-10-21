@@ -64,6 +64,19 @@ pub struct CacheV1 {
     /// the local log snapshot (`codex_rate_limit`) when absent/failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_appserver_usage: Option<(chrono::DateTime<chrono::Utc>, RateLimitStatus)>,
+    /// When the kept `claude_cli_usage` / `codex_appserver_usage` readings were
+    /// actually taken — their tuple time also moves on failed retries. Drives
+    /// the gauges' "n분 전" freshness line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_usage_as_of: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage_as_of: Option<chrono::DateTime<chrono::Utc>>,
+    /// Plan-limit readings over time (quota.rs) — the dashboard's 한도 기록.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_history: Vec<crate::quota::QuotaPoint>,
+    /// Codex's past readings were read back from its logs (one-time).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quota_backfilled: bool,
     /// Folder (in a synced cloud drive) where this device writes its usage
     /// file and reads the others'. `None` = multi-device sync off (local only).
     #[serde(default, skip_serializing_if = "Option::is_none")]

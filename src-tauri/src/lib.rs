@@ -7,6 +7,7 @@ pub mod logging;
 pub mod model;
 pub mod orgreport;
 pub mod pace;
+pub mod quota;
 pub mod pricing;
 pub mod pricing_sync;
 pub mod scheduler;
@@ -416,6 +417,7 @@ pub fn run() {
             commands::get_heatmap,
             commands::get_sessions,
             commands::get_insights,
+            commands::get_quota_history,
             commands::export_data,
             commands::get_devices,
             commands::get_settings,

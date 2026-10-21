@@ -70,6 +70,10 @@ export interface SourceSummary {
   auth: "ok" | "logged_out" | "stale";
   /** Per plan window: speed, where it lands at reset, when it runs out. */
   pace: WindowPace[];
+  /** Gauge provenance: Claude's own /usage, meterly's log estimate, or the live Codex server. */
+  limits_origin: "usage" | "estimate" | "live" | null;
+  /** When that reading was taken (null for the estimate). */
+  limits_as_of: string | null;
 }
 
 /** Forecast for one plan window (backend `pace.rs`). */
@@ -287,6 +291,24 @@ export interface Insights {
 }
 
 export const getInsights = (days = 7) => invoke<Insights>("get_insights", { days });
+
+/** One plan window's readings: [hours since it opened, used %]. */
+export interface QuotaPeriod {
+  resets_at: string;
+  current: boolean;
+  points: [number, number][];
+}
+
+/** A gauge's history (backend `quota.rs`), current window first. */
+export interface QuotaSeries {
+  key: string;
+  source: SourceId;
+  label: string;
+  length_hours: number;
+  periods: QuotaPeriod[];
+}
+
+export const getQuotaHistory = () => invoke<QuotaSeries[]>("get_quota_history");
 
 /** day: YYYY-MM-DD local (default today); highest cost first. */
 export const getSessions = (day?: string, limit = 5) =>

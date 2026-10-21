@@ -362,6 +362,7 @@ impl UsageSource for ClaudeCodeSource {
             // (54MB corpus — re-parse is cheap and self-healing), so no
             // cursors and no persistent seen_keys are needed.
             cursors: None,
+            rate_samples: Vec::new(),
         }
     }
 

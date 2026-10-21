@@ -54,6 +54,9 @@ pub struct ScanOutcome {
     /// (Codex). `None` = full-parse source (Claude): its events REPLACE the
     /// source's aggregates instead of adding to them.
     pub cursors: Option<SourceCursors>,
+    /// Timestamped plan-limit snapshots read during this scan (Codex logs),
+    /// for the quota history.
+    pub rate_samples: Vec<(chrono::DateTime<chrono::Utc>, RateLimitStatus)>,
 }
 
 /// Recent events window handed to `rate_limit` (kept by the scheduler, T6).
@@ -118,6 +121,14 @@ pub trait UsageSource: Send {
     fn scan(&mut self, cursors: &SourceCursors) -> ScanOutcome;
     fn health(&self) -> SourceHealth;
     fn rate_limit(&self, recent: &RecentEvents) -> RateLimitStatus;
+    /// Past plan-limit snapshots recorded in the source's own logs since
+    /// `since`, oldest first (quota-history backfill). Most sources have none.
+    fn rate_history_since(
+        &self,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<(chrono::DateTime<chrono::Utc>, RateLimitStatus)> {
+        Vec::new()
+    }
 }
 
 /// Registry entry: source metadata plus the resolved log root — adding a
@@ -232,6 +243,7 @@ mod tests {
                 }],
                 needs_rebuild: false,
                 cursors: None,
+                rate_samples: Vec::new(),
             }
         }
         fn health(&self) -> SourceHealth {

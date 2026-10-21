@@ -96,6 +96,11 @@ pub struct SourceSummary {
     pub auth: crate::model::AuthState,
     /// Per plan window: speed, where it lands at reset, when it runs out.
     pub pace: Vec<crate::pace::WindowPace>,
+    /// Where the gauge numbers come from: "usage" (Claude's own `/usage`),
+    /// "estimate" (meterly's log-based guess) or "live" (`codex app-server`).
+    pub limits_origin: Option<&'static str>,
+    /// When that reading was taken (None for the estimate, computed now).
+    pub limits_as_of: Option<chrono::DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,6 +358,19 @@ impl Engine {
         self.cache.version = cache::CACHE_VERSION;
         self.cache.backfill_start = Some(window_start);
 
+        // One-time quota-history backfill: Codex logs a rate_limits snapshot
+        // on every response, so past windows can be drawn right away.
+        if !self.cache.quota_backfilled {
+            let since = Utc::now() - chrono::Duration::days(crate::quota::HISTORY_DAYS);
+            for rt in &self.runtimes {
+                for (at, rl) in rt.source.rate_history_since(since) {
+                    let wins = crate::pace::windows(rt.id.as_str(), &rl, at);
+                    crate::quota::record(&mut self.cache.quota_history, &wins, at);
+                }
+            }
+            self.cache.quota_backfilled = true;
+        }
+
         // Re-read the logged-in account each cycle: the user can switch accounts
         // while the app runs, and the card label / rate-limit gauge track the
         // current login (read once at startup would go stale).
@@ -435,6 +453,10 @@ impl Engine {
                         &outcome.events,
                         aggregate::session_window_start(today),
                     );
+                    for (at, rl) in &outcome.rate_samples {
+                        let wins = crate::pace::windows(rt.id.as_str(), rl, *at);
+                        crate::quota::record(&mut self.cache.quota_history, &wins, *at);
+                    }
                     if let Some(cursors) = outcome.cursors {
                         self.cache.codex_cursors = cursors;
                     }
@@ -471,9 +493,10 @@ impl Engine {
             (Utc::now() - *at).num_seconds() >= CLAUDE_USAGE_MIN_INTERVAL_SECS
         });
         if due {
-            let fetched = crate::sources::claude_usage::fetch();
+            let (fetched, as_of) = crate::sources::claude_usage::fetch();
             if matches!(fetched, RateLimitStatus::Cli { .. }) {
                 self.cache.claude_cli_usage = Some((Utc::now(), fetched));
+                self.cache.claude_usage_as_of = as_of;
             } else if let Some((at, _)) = self.cache.claude_cli_usage.as_mut() {
                 *at = Utc::now();
             } else {
@@ -499,6 +522,7 @@ impl Engine {
             let fetched = crate::sources::codex_usage::fetch();
             if matches!(fetched, RateLimitStatus::Measured { .. }) {
                 self.cache.codex_appserver_usage = Some((Utc::now(), fetched));
+                self.cache.codex_usage_as_of = Some(Utc::now());
             } else if let Some((at, _)) = self.cache.codex_appserver_usage.as_mut() {
                 *at = Utc::now();
             }
@@ -529,7 +553,10 @@ impl Engine {
         for s in &summary.sources {
             let wins = crate::pace::windows(s.id.as_str(), &s.rate_limit, now);
             self.pace.record(&s.display_name, &wins, now);
+            let at = s.limits_as_of.unwrap_or(now);
+            crate::quota::record(&mut self.cache.quota_history, &wins, at);
         }
+        crate::quota::prune(&mut self.cache.quota_history, now);
         self.fill_pace(&mut summary, now);
         // Compact per-cycle line — the main signal for "is it collecting?" on a
         // user's machine. Unhealthy sources are called out at WARN.
@@ -760,6 +787,15 @@ impl Engine {
                         _ => crate::model::AuthState::Ok,
                     },
                 };
+                let (limits_origin, limits_as_of) = match (&rate_limit, rt.id) {
+                    (RateLimitStatus::Cli { .. }, _) => (Some("usage"), self.cache.claude_usage_as_of),
+                    (RateLimitStatus::Estimated { .. }, _) => (Some("estimate"), None),
+                    (RateLimitStatus::Measured { .. }, SourceId::Codex) => {
+                        (Some("live"), self.cache.codex_usage_as_of)
+                    }
+                    (RateLimitStatus::Measured { .. }, _) => (Some("live"), None),
+                    (RateLimitStatus::Unavailable, _) => (None, None),
+                };
                 SourceSummary {
                     id: rt.id,
                     display_name: rt.display_name.to_string(),
@@ -772,6 +808,8 @@ impl Engine {
                     account,
                     auth,
                     pace: Vec::new(),
+                    limits_origin,
+                    limits_as_of,
                 }
             })
             .collect();
@@ -791,6 +829,11 @@ impl Engine {
                 .map(|w| self.pace.compute(w, now))
                 .collect();
         }
+    }
+
+    /// Plan-limit history grouped into windows (dashboard 한도 기록).
+    pub fn quota_series(&self) -> Vec<crate::quota::QuotaSeries> {
+        crate::quota::series(&self.cache.quota_history, Utc::now())
     }
 
     /// Reset / run-out notifications queued by the last refresh.
@@ -2079,6 +2122,8 @@ mod tests {
             account: None,
             auth: crate::model::AuthState::Ok,
             pace: vec![],
+            limits_origin: None,
+            limits_as_of: None,
         }
     }
 
