@@ -92,6 +92,15 @@ pub fn open_dashboard(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// The popover reports its content height (logical px); the window grows to
+/// fit it, up to the bottom of the screen.
+#[tauri::command]
+pub fn fit_popover(window: tauri::WebviewWindow, height: f64) {
+    if window.label() == "popover" && height.is_finite() && height > 0.0 {
+        crate::set_popover_want(&window, height);
+    }
+}
+
 // ---- Settings window ----
 
 #[derive(serde::Serialize)]

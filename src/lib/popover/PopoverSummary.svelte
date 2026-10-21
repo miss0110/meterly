@@ -10,6 +10,7 @@
     refreshNow,
     openDashboard,
     openSettings,
+    fitPopover,
     onUsageUpdated,
     type Summary,
     type SourceSummary,
@@ -55,6 +56,26 @@
   // Ticks every 30s so reset countdowns stay live while the popover is open.
   let now = $state<number>(Date.now());
 
+  // Grow the window to fit everything (Codex used to sit below the fold of
+  // the fixed 600px window). The backend caps it at the screen bottom.
+  let root: HTMLDivElement;
+  let body: HTMLDivElement;
+  let bodyInner: HTMLDivElement;
+  let lastReported = 0;
+  function reportHeight() {
+    if (!root || !body || !bodyInner) return;
+    const chrome = root.offsetHeight - body.clientHeight;
+    const want = Math.ceil(chrome + bodyInner.offsetHeight);
+    if (Math.abs(want - lastReported) < 1) return;
+    lastReported = want;
+    fitPopover(want).catch(() => {});
+  }
+  $effect(() => {
+    // Re-measure whenever what the body renders changes.
+    void [summary, devices, view, updateVersion, pctMode];
+    queueMicrotask(reportHeight);
+  });
+
   function loadDevices() {
     getDevices()
       .then((d) => (devices = d))
@@ -83,7 +104,13 @@
     });
     const unlistenUpdate = onUpdateAvailable((v) => (updateVersion = v));
     const tick = setInterval(() => (now = Date.now()), 30_000);
+    // Hidden pages skip ResizeObserver delivery until shown, so the effect
+    // below also measures after each data change (layout reads are sync).
+    const ro = new ResizeObserver(reportHeight);
+    ro.observe(bodyInner);
+    ro.observe(root);
     return () => {
+      ro.disconnect();
       unlisten.then((fn) => fn());
       unlistenUpdate.then((fn) => fn());
       clearInterval(tick);
@@ -301,7 +328,7 @@
   }
 </script>
 
-<div class="popover">
+<div class="popover" bind:this={root}>
   <header>
     <span class="app-name"><span class="orb" aria-hidden="true"></span>meterly</span>
     <div class="head-right">
@@ -333,7 +360,8 @@
     </button>
   {/if}
 
-  <div class="body">
+  <div class="body" bind:this={body}>
+  <div class="body-inner" bind:this={bodyInner}>
   {#if summary === null}
     <p class="muted center">불러오는 중…</p>
   {:else}
@@ -477,6 +505,7 @@
     {/if}
   {/if}
   </div>
+  </div>
 
   <footer>
     <button class="primary" onclick={() => openDashboard()}>대시보드 열기</button>
@@ -532,10 +561,12 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .body-inner {
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
-    scrollbar-width: none;
   }
   .body::-webkit-scrollbar {
     display: none;

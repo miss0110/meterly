@@ -294,6 +294,8 @@ export const getSessions = (day?: string, limit = 5) =>
 export const exportData = (range: Range, format: "csv" | "json") =>
   invoke<string>("export_data", { range, format });
 export const openDashboard = () => invoke<void>("open_dashboard");
+/** Popover only: grow/shrink the window to this content height (logical px). */
+export const fitPopover = (height: number) => invoke<void>("fit_popover", { height });
 
 export const onUsageUpdated = (
   handler: (summary: Summary) => void,

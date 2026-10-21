@@ -187,10 +187,58 @@ fn toggle_popover(app: &AppHandle) {
     if popover.is_visible().unwrap_or(false) {
         let _ = popover.hide();
     } else {
+        fit_popover_height(&popover);
         place_popover(&popover);
         let _ = popover.show();
         let _ = popover.set_focus();
     }
+}
+
+/// Popover content height (logical px) last reported by the frontend.
+static POPOVER_WANT: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+const POPOVER_WIDTH: f64 = 420.0;
+const POPOVER_MIN_HEIGHT: f64 = 360.0;
+/// Gap kept between the popover's bottom edge and the screen's work area.
+const POPOVER_SCREEN_MARGIN: f64 = 12.0;
+
+pub(crate) fn set_popover_want(popover: &tauri::WebviewWindow, height: f64) {
+    *POPOVER_WANT.lock().unwrap_or_else(|e| e.into_inner()) = Some(height);
+    fit_popover_height(popover);
+}
+
+/// Size the popover to its content, capped so it never runs past the bottom
+/// of the tray's screen (it opens downward from the menu bar). Re-run on every
+/// show: the tray may now be on a shorter display.
+fn fit_popover_height(popover: &tauri::WebviewWindow) {
+    let Some(want) = *POPOVER_WANT.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let tray = *TRAY_RECT.lock().unwrap_or_else(|e| e.into_inner());
+    let monitor = match tray {
+        Some((x, y, w, h)) => popover.monitor_from_point(x + w / 2.0, y + h / 2.0),
+        None => popover.primary_monitor(),
+    };
+    let mut height = want.max(POPOVER_MIN_HEIGHT);
+    if let Ok(Some(m)) = monitor {
+        let scale = m.scale_factor();
+        let area = m.work_area();
+        let bottom = (area.position.y as f64 + area.size.height as f64) / scale;
+        let top = match tray {
+            Some((_, y, _, h)) => (y + h) / scale,
+            None => area.position.y as f64 / scale,
+        };
+        let room = bottom - top - POPOVER_SCREEN_MARGIN;
+        height = height.min(room.max(POPOVER_MIN_HEIGHT));
+    }
+    let current = popover
+        .inner_size()
+        .ok()
+        .zip(popover.scale_factor().ok())
+        .map(|(s, f)| s.height as f64 / f);
+    if current.is_some_and(|c| (c - height).abs() < 1.0) {
+        return;
+    }
+    let _ = popover.set_size(tauri::LogicalSize::new(POPOVER_WIDTH, height.round()));
 }
 
 /// Put the popover under the tray icon. The positioner plugin unwraps
@@ -364,6 +412,7 @@ pub fn run() {
             commands::get_dashboard,
             commands::refresh_now,
             commands::open_dashboard,
+            commands::fit_popover,
             commands::get_heatmap,
             commands::get_sessions,
             commands::get_insights,
@@ -512,8 +561,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Hide the popover when it loses focus.
-            if window.label() == "popover" {
+            // Hide the popover when it loses focus (kept open under the
+            // METERLY_SHOW screenshot hook, which never gives it focus).
+            if window.label() == "popover" && std::env::var_os("METERLY_SHOW").is_none() {
                 if let tauri::WindowEvent::Focused(false) = event {
                     let _ = window.hide();
                 }
