@@ -209,18 +209,34 @@
           .map((x) => ({ id: x.device_id, hostname: x.hostname }));
       })
       .catch(() => {});
-    load();
+    // The dashboard window lives hidden most of the time. A hidden WebKit
+    // page never runs requestAnimationFrame, so every Chart.js render queued
+    // there leaves its animations pending forever (~1 GB after ~1k usage
+    // updates). While hidden, only mark the view stale; redraw once on show.
+    let stale = false;
+    const loadIfVisible = () => {
+      if (document.hidden) stale = true;
+      else load();
+    };
+    const onVisibility = () => {
+      if (!document.hidden && stale) {
+        stale = false;
+        load();
+      }
+    };
+    loadIfVisible();
     const unlisten = onUsageUpdated((s) => {
       summary = s;
-      load();
+      loadIfVisible();
     });
+    document.addEventListener("visibilitychange", onVisibility);
     // Re-render charts when the OS theme flips (colors are theme-selected).
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onTheme = () => load();
-    mq.addEventListener("change", onTheme);
+    mq.addEventListener("change", loadIfVisible);
     return () => {
       unlisten.then((fn) => fn());
-      mq.removeEventListener("change", onTheme);
+      document.removeEventListener("visibilitychange", onVisibility);
+      mq.removeEventListener("change", loadIfVisible);
     };
   });
 
