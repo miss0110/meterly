@@ -160,6 +160,44 @@ pub fn prune(buckets: &mut Vec<DailyBucket>, window_start: NaiveDate) {
     buckets.retain(|b| b.date >= window_start);
 }
 
+/// Claude Code deletes session logs ~30 days after their last write
+/// (`cleanupPeriodDays`), so a full re-parse loses whole old days. Days at
+/// least this old are only replaced when the logs still hold at least as much.
+pub const LOG_TRUSTED_DAYS: i64 = 25;
+
+/// Carry old days forward across a full re-parse: for each day older than
+/// `LOG_TRUSTED_DAYS`, if the rebuilt buckets total less than the previous
+/// ones (logs pruned), keep the previous buckets for that day instead. Recent
+/// days always take the rebuilt numbers (corrections, re-attribution).
+pub fn carry_pruned_days<B>(
+    previous: Vec<B>,
+    rebuilt: &mut Vec<B>,
+    today: NaiveDate,
+    date_of: impl Fn(&B) -> NaiveDate,
+    total_of: impl Fn(&B) -> u64,
+) {
+    let trusted_from = today - Duration::days(LOG_TRUSTED_DAYS);
+    let day_totals = |bs: &[B]| {
+        let mut m: HashMap<NaiveDate, u64> = HashMap::new();
+        for b in bs {
+            *m.entry(date_of(b)).or_default() += total_of(b);
+        }
+        m
+    };
+    let old = day_totals(&previous);
+    let new = day_totals(rebuilt);
+    let keep: std::collections::HashSet<NaiveDate> = old
+        .iter()
+        .filter(|(d, total)| **d < trusted_from && new.get(*d).copied().unwrap_or(0) < **total)
+        .map(|(d, _)| *d)
+        .collect();
+    if keep.is_empty() {
+        return;
+    }
+    rebuilt.retain(|b| !keep.contains(&date_of(b)));
+    rebuilt.extend(previous.into_iter().filter(|b| keep.contains(&date_of(b))));
+}
+
 /// A request re-reading at least this much context is "big" — the insights
 /// panel suggests /compact or a fresh session for sessions that live there.
 /// (2026-10 data: requests ≥300K were ~half of all requests and most of cost.)
@@ -442,6 +480,52 @@ pub fn range_start(range: &str, today: NaiveDate) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn day_bucket(date: NaiveDate, project: &str, input: u64) -> DailyBucket {
+        DailyBucket {
+            date,
+            source: SourceId::ClaudeCode,
+            model: Some("claude-opus-5-5".into()),
+            project: Some(project.into()),
+            input,
+            output: 0,
+            cache_read: 0,
+            cache_creation: 0,
+        }
+    }
+
+    #[test]
+    fn pruned_log_days_survive_a_full_reparse() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 21).unwrap();
+        let gone = today - Duration::days(40); // logs deleted entirely
+        let partial = today - Duration::days(29); // some sessions deleted
+        let grown = today - Duration::days(27); // logs now hold more
+        let recent = today - Duration::days(3); // re-attributed
+        let previous = vec![
+            day_bucket(gone, "a", 100),
+            day_bucket(partial, "a", 50),
+            day_bucket(partial, "b", 50),
+            day_bucket(grown, "a", 10),
+            day_bucket(recent, "a", 90),
+        ];
+        let mut rebuilt = vec![
+            day_bucket(partial, "a", 50),
+            day_bucket(grown, "a", 30),
+            day_bucket(recent, "c", 40),
+        ];
+        carry_pruned_days(previous, &mut rebuilt, today, |b| b.date, |b| b.total());
+        let total = |d: NaiveDate| -> u64 {
+            rebuilt.iter().filter(|b| b.date == d).map(|b| b.total()).sum()
+        };
+        assert_eq!(total(gone), 100, "deleted day kept");
+        assert_eq!(total(partial), 100, "partially deleted day keeps the fuller history");
+        assert_eq!(rebuilt.iter().filter(|b| b.date == partial).count(), 2, "no double count");
+        assert_eq!(total(grown), 30, "logs win when they hold at least as much");
+        assert_eq!(total(recent), 40, "recent days always rebuilt");
+        assert!(rebuilt
+            .iter()
+            .all(|b| !(b.date == recent && b.project.as_deref() == Some("a"))));
+    }
 
     #[test]
     fn backfill_start_is_first_of_month_five_back() {

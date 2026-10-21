@@ -365,18 +365,33 @@ impl Engine {
                 SourceId::ClaudeCode => {
                     let outcome = rt.source.scan(&SourceCursors::default());
                     if !matches!(rt.source.health(), SourceHealth::Error { .. }) {
-                        // Full re-parse: REPLACE claude aggregates.
-                        self.cache.daily_claude.clear();
+                        // Full re-parse: REPLACE claude aggregates — except
+                        // old days whose logs Claude Code has since deleted.
+                        let previous = std::mem::take(&mut self.cache.daily_claude);
                         aggregate::ingest(
                             &mut self.cache.daily_claude,
                             &outcome.events,
                             window_start,
                         );
-                        self.cache.hourly_claude.clear();
+                        aggregate::carry_pruned_days(
+                            previous,
+                            &mut self.cache.daily_claude,
+                            today,
+                            |b| b.date,
+                            |b| b.total(),
+                        );
+                        let previous = std::mem::take(&mut self.cache.hourly_claude);
                         aggregate::ingest_hourly(
                             &mut self.cache.hourly_claude,
                             &outcome.events,
                             window_start,
+                        );
+                        aggregate::carry_pruned_days(
+                            previous,
+                            &mut self.cache.hourly_claude,
+                            today,
+                            |b| b.date,
+                            |b| b.total,
                         );
                         self.cache.sessions_claude.clear();
                         aggregate::ingest_sessions(
