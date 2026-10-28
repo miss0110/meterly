@@ -19,9 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::model::{RateLimitStatus, SourceHealth, SourceId, UsageEvent};
+use crate::model::{EventTags, RateLimitStatus, SourceHealth, SourceId, UsageEvent};
 
 use super::{CursorEntry, RecentEvents, ScanOutcome, SourceCursors, UsageSource};
 
@@ -43,6 +43,17 @@ struct RateLimitSnapshot {
     secondary_resets_at: Option<DateTime<Utc>>,
 }
 
+/// One finished Codex turn (`task_complete`): how long it took.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnTiming {
+    pub at: DateTime<Utc>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub duration_ms: u64,
+    /// Time to first token, when logged.
+    pub ttft_ms: Option<u64>,
+}
+
 impl RateLimitSnapshot {
     fn status(&self) -> RateLimitStatus {
         RateLimitStatus::Measured {
@@ -62,6 +73,8 @@ pub struct CodexSource {
     latest_rate_limits: Option<RateLimitSnapshot>,
     /// Timestamped snapshots read during the current scan (quota history).
     rate_samples: Vec<(DateTime<Utc>, RateLimitStatus)>,
+    /// Finished turns read during the current scan (latency per effort).
+    turn_timings: Vec<TurnTiming>,
 }
 
 /// Raw record envelope — unknown fields ignored by serde.
@@ -133,6 +146,7 @@ impl CodexSource {
             last_health: SourceHealth::Ok,
             latest_rate_limits: None,
             rate_samples: Vec::new(),
+            turn_timings: Vec::new(),
         }
     }
 
@@ -170,8 +184,9 @@ impl CodexSource {
         seed_total: Option<u64>,
         seed_model: Option<String>,
         seed_project: Option<String>,
+        seed_tags: EventTags,
         events: &mut Vec<UsageEvent>,
-    ) -> (u64, u64, Option<u64>, Option<String>, Option<String>) {
+    ) -> (u64, u64, Option<u64>, Option<String>, Option<String>, EventTags) {
         let mut skipped: u64 = 0;
         let mut consumed: u64 = 0;
         // T1 (a) rule state: previous cumulative total in THIS file.
@@ -180,6 +195,8 @@ impl CodexSource {
         let mut current_model: Option<String> = seed_model;
         // Session project (from session_meta cwd) in THIS file.
         let mut current_project: Option<String> = seed_project;
+        // Effort (turn_context) and subagent (session_meta) in THIS file.
+        let mut current_tags: EventTags = seed_tags;
 
         for chunk in content.split_inclusive('\n') {
             let terminated = chunk.ends_with('\n');
@@ -199,6 +216,7 @@ impl CodexSource {
                         &mut prev_total,
                         &mut current_model,
                         &mut current_project,
+                        &mut current_tags,
                         events,
                     );
                 }
@@ -215,10 +233,11 @@ impl CodexSource {
                 &mut prev_total,
                 &mut current_model,
                 &mut current_project,
+                &mut current_tags,
                 events,
             );
         }
-        (skipped, consumed, prev_total, current_model, current_project)
+        (skipped, consumed, prev_total, current_model, current_project, current_tags)
     }
 
     /// Handle one complete JSONL record line (T5 rules unchanged).
@@ -230,6 +249,7 @@ impl CodexSource {
         prev_total: &mut Option<u64>,
         current_model: &mut Option<String>,
         current_project: &mut Option<String>,
+        current_tags: &mut EventTags,
         events: &mut Vec<UsageEvent>,
     ) {
         let record: RawRecord = match serde_json::from_str(line) {
@@ -248,6 +268,18 @@ impl CodexSource {
                 {
                     *current_project = crate::sources::project_from_cwd(cwd);
                 }
+                // Spawned subagent threads: Codex leaves the role empty so
+                // far (nicknames are random) — group them as "subagent".
+                let spawn = payload
+                    .and_then(|p| p.get("source"))
+                    .and_then(|s| s.get("subagent"));
+                if let Some(spawn) = spawn {
+                    let role = spawn
+                        .get("thread_spawn")
+                        .and_then(|t| t.get("agent_role"))
+                        .and_then(|r| r.as_str());
+                    current_tags.agent = Some(role.unwrap_or("subagent").to_string());
+                }
             }
             Some("turn_context") => {
                 if let Some(model) = payload
@@ -256,13 +288,36 @@ impl CodexSource {
                 {
                     *current_model = Some(model.to_string());
                 }
+                if let Some(effort) = payload
+                    .and_then(|p| p.get("effort"))
+                    .and_then(|e| e.as_str())
+                {
+                    current_tags.effort = Some(effort.to_string());
+                }
             }
             Some("event_msg") => {
-                let is_token_count = payload
-                    .and_then(|p| p.get("type"))
-                    .and_then(|t| t.as_str())
-                    == Some("token_count");
-                if !is_token_count {
+                let msg_type = payload.and_then(|p| p.get("type")).and_then(|t| t.as_str());
+                if msg_type == Some("task_complete") {
+                    // Turn latency per model/effort (dashboard effort table).
+                    let p = payload.expect("task_complete implies payload");
+                    let at = record
+                        .timestamp
+                        .as_deref()
+                        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                        .map(|t| t.with_timezone(&Utc));
+                    let duration = p.get("duration_ms").and_then(|v| v.as_u64());
+                    if let (Some(at), Some(duration_ms)) = (at, duration) {
+                        self.turn_timings.push(TurnTiming {
+                            at,
+                            model: current_model.clone(),
+                            effort: current_tags.effort.clone(),
+                            duration_ms,
+                            ttft_ms: p.get("time_to_first_token_ms").and_then(|v| v.as_u64()),
+                        });
+                    }
+                    return;
+                }
+                if msg_type != Some("token_count") {
                     return; // other event_msg kinds are not ours
                 }
                 let payload = payload.expect("token_count implies payload");
@@ -328,6 +383,7 @@ impl CodexSource {
                     output_tokens: last.output_tokens,
                     cache_read_tokens: last.cached_input_tokens,
                     cache_creation_tokens: 0,
+                    tags: current_tags.clone(),
                 });
             }
             _ => {} // response_item, legacy flat records, …
@@ -465,7 +521,7 @@ impl UsageSource for CodexSource {
             }
 
             let prior = cursors.0.get(uuid);
-            let (start_offset, seed_total, seed_model, seed_project) = match prior {
+            let (start_offset, seed_total, seed_model, seed_project, seed_tags) = match prior {
                 // Truncation/rewrite backstop: cursors are untrustworthy.
                 Some(c) if size < c.offset => {
                     needs_rebuild = true;
@@ -476,8 +532,18 @@ impl UsageSource for CodexSource {
                     new_cursors.0.insert(uuid.clone(), c.clone());
                     continue;
                 }
-                Some(c) => (c.offset, c.prev_total, c.model.clone(), c.project.clone()),
-                None => (0u64, None, None, None),
+                Some(c) => (
+                    c.offset,
+                    c.prev_total,
+                    c.model.clone(),
+                    c.project.clone(),
+                    EventTags {
+                        agent: c.agent.clone(),
+                        effort: c.effort.clone(),
+                        ..Default::default()
+                    },
+                ),
+                None => (0u64, None, None, None, EventTags::default()),
             };
 
             use std::io::{Read, Seek, SeekFrom};
@@ -507,8 +573,15 @@ impl UsageSource for CodexSource {
                 continue;
             }
 
-            let (skipped, consumed, prev_total, model, project) =
-                self.parse_content(uuid, &content, seed_total, seed_model, seed_project, &mut events);
+            let (skipped, consumed, prev_total, model, project, tags) = self.parse_content(
+                uuid,
+                &content,
+                seed_total,
+                seed_model,
+                seed_project,
+                seed_tags,
+                &mut events,
+            );
             skipped_lines += skipped;
             new_cursors.0.insert(
                 uuid.clone(),
@@ -519,6 +592,8 @@ impl UsageSource for CodexSource {
                     prev_total,
                     model,
                     project,
+                    agent: tags.agent,
+                    effort: tags.effort,
                 },
             );
         }
@@ -541,6 +616,7 @@ impl UsageSource for CodexSource {
             needs_rebuild,
             cursors: Some(new_cursors),
             rate_samples: std::mem::take(&mut self.rate_samples),
+            turn_timings: std::mem::take(&mut self.turn_timings),
         }
     }
 

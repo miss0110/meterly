@@ -36,6 +36,11 @@ pub struct CursorEntry {
     /// file head and later scans start past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Subagent role and latest turn_context effort — same carry-over reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// Cursor map for one source. Key semantics are per-source: Claude uses the
@@ -57,6 +62,8 @@ pub struct ScanOutcome {
     /// Timestamped plan-limit snapshots read during this scan (Codex logs),
     /// for the quota history.
     pub rate_samples: Vec<(chrono::DateTime<chrono::Utc>, RateLimitStatus)>,
+    /// Finished turns with their duration (Codex `task_complete`).
+    pub turn_timings: Vec<crate::sources::codex::TurnTiming>,
 }
 
 /// Recent events window handed to `rate_limit` (kept by the scheduler, T6).
@@ -240,10 +247,12 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
+                    tags: Default::default(),
                 }],
                 needs_rebuild: false,
                 cursors: None,
                 rate_samples: Vec::new(),
+                turn_timings: Vec::new(),
             }
         }
         fn health(&self) -> SourceHealth {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use chrono::DateTime;
 use serde::Deserialize;
 
-use crate::model::{RateLimitStatus, SourceHealth, SourceId, UsageEvent};
+use crate::model::{EventTags, RateLimitStatus, SourceHealth, SourceId, UsageEvent};
 
 use super::{RecentEvents, ScanOutcome, SourceCursors, UsageSource};
 
@@ -293,6 +293,10 @@ impl UsageSource for ClaudeCodeSource {
                     continue;
                 }
             };
+            let is_subagent = path
+                .parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == "subagents");
             let session_id = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -316,7 +320,7 @@ impl UsageSource for ClaudeCodeSource {
                 if line.trim().is_empty() {
                     continue;
                 }
-                match parse_line(line, &session_id, &project) {
+                match parse_line(line, &session_id, &project, is_subagent) {
                     LineOutcome::Event(event) => match &event.dedup_key {
                         Some(key) => {
                             if let Some(&idx) = by_key.get(key) {
@@ -363,6 +367,7 @@ impl UsageSource for ClaudeCodeSource {
             // cursors and no persistent seen_keys are needed.
             cursors: None,
             rate_samples: Vec::new(),
+            turn_timings: Vec::new(),
         }
     }
 
@@ -387,6 +392,18 @@ struct RawRecord {
     #[serde(rename = "requestId")]
     request_id: Option<String>,
     message: Option<RawMessage>,
+    // Claude Code's own per-request attribution (names only).
+    #[serde(rename = "attributionAgent")]
+    attribution_agent: Option<String>,
+    #[serde(rename = "attributionSkill")]
+    attribution_skill: Option<String>,
+    #[serde(rename = "attributionPlugin")]
+    attribution_plugin: Option<String>,
+    #[serde(rename = "attributionMcpServer")]
+    attribution_mcp_server: Option<String>,
+    #[serde(rename = "attributionMcpTool")]
+    attribution_mcp_tool: Option<String>,
+    effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +425,17 @@ struct RawUsage {
     cache_read_input_tokens: u64,
     #[serde(default)]
     cache_creation_input_tokens: u64,
+    speed: Option<String>,
+    cache_creation: Option<RawCacheCreation>,
+}
+
+/// Cache writes split by lifetime — tells which TTL the session's cache has.
+#[derive(Deserialize)]
+struct RawCacheCreation {
+    #[serde(default)]
+    ephemeral_1h_input_tokens: u64,
+    #[serde(default)]
+    ephemeral_5m_input_tokens: u64,
 }
 
 enum LineOutcome {
@@ -441,7 +469,12 @@ fn file_project(content: &str) -> Option<String> {
     None
 }
 
-fn parse_line(line: &str, session_id: &str, project: &Option<String>) -> LineOutcome {
+fn parse_line(
+    line: &str,
+    session_id: &str,
+    project: &Option<String>,
+    is_subagent: bool,
+) -> LineOutcome {
     let raw: RawRecord = match serde_json::from_str(line) {
         Ok(raw) => raw,
         Err(_) => return LineOutcome::Skipped,
@@ -483,6 +516,28 @@ fn parse_line(line: &str, session_id: &str, project: &Option<String>) -> LineOut
         output_tokens: usage.output_tokens,
         cache_read_tokens: usage.cache_read_input_tokens,
         cache_creation_tokens: usage.cache_creation_input_tokens,
+        tags: EventTags {
+            // Subagent transcripts live in `<session>/subagents/`; older
+            // ones predate attributionAgent.
+            agent: raw
+                .attribution_agent
+                .or_else(|| is_subagent.then(|| "subagent".to_string())),
+            skill: raw.attribution_skill,
+            plugin: raw.attribution_plugin,
+            mcp_server: raw.attribution_mcp_server,
+            mcp_tool: raw.attribution_mcp_tool,
+            effort: raw.effort,
+            speed: usage.speed,
+            cache_ttl: usage.cache_creation.and_then(|c| {
+                if c.ephemeral_1h_input_tokens > 0 {
+                    Some("1h".to_string())
+                } else if c.ephemeral_5m_input_tokens > 0 {
+                    Some("5m".to_string())
+                } else {
+                    None
+                }
+            }),
+        },
     })
 }
 

@@ -51,6 +51,38 @@ pub struct UsageEvent {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// What this request was spent on (subagent, skill, MCP server, effort…)
+    /// — names only, never prompt content. Local dashboard only; never sent
+    /// in org reports.
+    #[serde(default)]
+    pub tags: EventTags,
+}
+
+/// Per-request attribution. Claude Code writes these itself
+/// (`attributionAgent/Skill/Plugin/McpServer/McpTool`, `effort`,
+/// `usage.speed`); Codex gives effort (turn_context) and subagent sessions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventTags {
+    /// Subagent type (e.g. "Explore"); `None` = the main conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
+    /// Reasoning effort ("medium", "high", "xhigh", …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Claude `usage.speed` ("standard" / "fast").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+    /// Prompt-cache lifetime this request wrote with: "1h" or "5m" (Claude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
 }
 
 impl UsageEvent {
@@ -150,6 +182,7 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 1000,
             cache_creation_tokens: 200,
+            tags: Default::default(),
         }
     }
 

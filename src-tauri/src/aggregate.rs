@@ -198,6 +198,119 @@ pub fn carry_pruned_days<B>(
     rebuilt.extend(previous.into_iter().filter(|b| keep.contains(&date_of(b))));
 }
 
+/// Attribution rows (who/what spent the tokens) are kept this long — Claude's
+/// own log horizon, so a full re-parse can always rebuild them.
+pub const ATTRIBUTION_DAYS: i64 = 30;
+
+/// One (date, source, kind, name, model) attribution row. `kind` is "agent"
+/// (name "main" = the main conversation), "skill", "plugin", "mcp" (server),
+/// "mcp_tool" ("server · tool"), "effort" or "speed". Names come from the
+/// logs' own attribution fields — never prompt content — and stay local.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttributionBucket {
+    pub date: NaiveDate,
+    pub source: SourceId,
+    pub kind: String,
+    pub name: String,
+    pub model: Option<String>,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_creation: u64,
+}
+
+impl AttributionBucket {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_creation
+    }
+
+    pub fn cost_usd(&self) -> Option<f64> {
+        let model = self.model.as_deref()?;
+        pricing::cost_usd(model, self.input, self.output, self.cache_read, self.cache_creation)
+    }
+}
+
+pub fn attribution_window_start(today: NaiveDate) -> NaiveDate {
+    today - Duration::days(ATTRIBUTION_DAYS - 1)
+}
+
+/// The (kind, name) rows one request counts toward.
+fn attribution_keys(t: &crate::model::EventTags) -> Vec<(&'static str, String)> {
+    let mut out = vec![("agent", t.agent.clone().unwrap_or_else(|| "main".into()))];
+    if let Some(v) = &t.skill {
+        out.push(("skill", v.clone()));
+    }
+    if let Some(v) = &t.plugin {
+        out.push(("plugin", v.clone()));
+    }
+    if let Some(server) = &t.mcp_server {
+        out.push(("mcp", server.clone()));
+        if let Some(tool) = &t.mcp_tool {
+            out.push(("mcp_tool", format!("{server} · {tool}")));
+        }
+    }
+    if let Some(v) = &t.effort {
+        out.push(("effort", v.clone()));
+    }
+    if let Some(v) = &t.speed {
+        out.push(("speed", v.clone()));
+    }
+    out
+}
+
+/// Fold events into attribution rows (local tz), dropping pre-window events.
+pub fn ingest_attribution(
+    buckets: &mut Vec<AttributionBucket>,
+    events: &[UsageEvent],
+    window_start: NaiveDate,
+) {
+    let mut index: HashMap<(NaiveDate, SourceId, &'static str, String, Option<String>), usize> =
+        HashMap::new();
+    for (i, b) in buckets.iter().enumerate() {
+        let kind: &'static str = match b.kind.as_str() {
+            "agent" => "agent",
+            "skill" => "skill",
+            "plugin" => "plugin",
+            "mcp" => "mcp",
+            "mcp_tool" => "mcp_tool",
+            "effort" => "effort",
+            _ => "speed",
+        };
+        index.insert((b.date, b.source, kind, b.name.clone(), b.model.clone()), i);
+    }
+    for ev in events {
+        let date = ev.timestamp.with_timezone(&Local).date_naive();
+        if date < window_start {
+            continue;
+        }
+        for (kind, name) in attribution_keys(&ev.tags) {
+            let key = (date, ev.source, kind, name, ev.model.clone());
+            let i = *index.entry(key.clone()).or_insert_with(|| {
+                buckets.push(AttributionBucket {
+                    date,
+                    source: ev.source,
+                    kind: kind.to_string(),
+                    name: key.3.clone(),
+                    model: key.4.clone(),
+                    requests: 0,
+                    input: 0,
+                    output: 0,
+                    cache_read: 0,
+                    cache_creation: 0,
+                });
+                buckets.len() - 1
+            });
+            let b = &mut buckets[i];
+            b.requests += 1;
+            b.input += ev.input_tokens;
+            b.output += ev.output_tokens;
+            b.cache_read += ev.cache_read_tokens;
+            b.cache_creation += ev.cache_creation_tokens;
+        }
+    }
+}
+
 /// A request re-reading at least this much context is "big" — the insights
 /// panel suggests /compact or a fresh session for sessions that live there.
 /// (2026-10 data: requests ≥300K were ~half of all requests and most of cost.)
@@ -495,6 +608,49 @@ mod tests {
     }
 
     #[test]
+    fn attribution_counts_each_tag_and_main_by_default() {
+        let at = Local.with_ymd_and_hms(2026, 10, 21, 10, 0, 0).unwrap().with_timezone(&Utc);
+        let mk = |tags: crate::model::EventTags, input: u64| UsageEvent {
+            source: SourceId::ClaudeCode,
+            session_id: "s".into(),
+            dedup_key: None,
+            timestamp: at,
+            model: Some("claude-opus-5-5".into()),
+            project: None,
+            input_tokens: input,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            tags,
+        };
+        let events = vec![
+            mk(Default::default(), 10),
+            mk(
+                crate::model::EventTags {
+                    agent: Some("Explore".into()),
+                    mcp_server: Some("Claude Browser".into()),
+                    mcp_tool: Some("computer".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+                5,
+            ),
+        ];
+        let mut b = Vec::new();
+        ingest_attribution(&mut b, &events, at.with_timezone(&Local).date_naive());
+        ingest_attribution(&mut b, &events, at.with_timezone(&Local).date_naive());
+        let get = |kind: &str, name: &str| {
+            b.iter().find(|x| x.kind == kind && x.name == name).map(|x| (x.requests, x.input))
+        };
+        assert_eq!(get("agent", "main"), Some((2, 20)));
+        assert_eq!(get("agent", "Explore"), Some((2, 10)));
+        assert_eq!(get("mcp", "Claude Browser"), Some((2, 10)));
+        assert_eq!(get("mcp_tool", "Claude Browser · computer"), Some((2, 10)));
+        assert_eq!(get("effort", "high"), Some((2, 10)));
+        assert_eq!(get("skill", "x"), None);
+    }
+
+    #[test]
     fn pruned_log_days_survive_a_full_reparse() {
         let today = NaiveDate::from_ymd_opt(2026, 10, 21).unwrap();
         let gone = today - Duration::days(40); // logs deleted entirely
@@ -557,6 +713,7 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            tags: Default::default(),
         }
     }
 
@@ -599,6 +756,7 @@ mod tests {
             output_tokens: 500,
             cache_read_tokens: cr,
             cache_creation_tokens: cw,
+            tags: Default::default(),
         };
         // Out of order on purpose: gaps are measured in time order.
         let events = vec![
@@ -666,6 +824,7 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            tags: Default::default(),
         };
         // t-6h is outside the 5h window; t-4h and t-1h are inside.
         let events = vec![mk(6, 100), mk(4, 40), mk(1, 2)];
@@ -682,6 +841,39 @@ mod tests {
                 assert_eq!(resets_at, now + Duration::hours(1));
             }
             other => panic!("expected Estimated, got {other:?}"),
+        }
+    }
+
+    /// Live check: attribution from the real Claude + Codex logs (last 7 days).
+    /// `cargo test --lib live_attribution_breakdown -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_attribution_breakdown() {
+        use crate::sources::{SourceCursors, UsageSource};
+        let home = dirs::home_dir().unwrap();
+        let from = Local::now().date_naive() - Duration::days(6);
+        let mut b = Vec::new();
+        let t0 = std::time::Instant::now();
+        let mut claude = crate::sources::claude_code::ClaudeCodeSource::new(home.join(".claude/projects"));
+        ingest_attribution(&mut b, &claude.scan(&SourceCursors::default()).events, from);
+        let t1 = t0.elapsed();
+        let mut codex = crate::sources::codex::make(home.join(".codex"));
+        let out = codex.scan(&SourceCursors::default());
+        ingest_attribution(&mut b, &out.events, from);
+        println!("claude {t1:?}, codex {:?}, turns {}", t0.elapsed() - t1, out.turn_timings.len());
+        for kind in ["agent", "skill", "plugin", "mcp", "mcp_tool", "effort", "speed"] {
+            let mut m: HashMap<(SourceId, String), (u64, f64)> = HashMap::new();
+            for x in b.iter().filter(|x| x.kind == kind) {
+                let e = m.entry((x.source, x.name.clone())).or_default();
+                e.0 += x.requests;
+                e.1 += x.cost_usd().unwrap_or(0.0);
+            }
+            let mut v: Vec<_> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+            println!("[{kind}]");
+            for ((src, name), (req, cost)) in v.into_iter().take(6) {
+                println!("  {:<11} {:<40} {:>6} req  ${:>8.2}", src.as_str(), name, req, cost);
+            }
         }
     }
 }

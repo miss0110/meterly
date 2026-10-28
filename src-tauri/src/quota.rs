@@ -43,8 +43,8 @@ pub fn record(history: &mut Vec<QuotaPoint>, wins: &[LimitWindow], at: DateTime<
         let last = history.iter().rev().find(|p| p.key == w.key);
         if let Some(last) = last {
             let same_period = period_id(Some(last.resets_at)) == period_id(Some(resets_at));
-            if same_period && at <= last.at {
-                continue; // out of order within a window: keep the series monotone in time
+            if at <= last.at {
+                continue; // only newer readings: a log rescan must not re-add history
             }
             let unchanged = (last.used_percent - w.used_percent).abs() < MIN_STEP_PERCENT;
             if same_period && unchanged && at - last.at < Duration::minutes(HEARTBEAT_MINUTES) {

@@ -8,6 +8,7 @@
     getSessions,
     getInsights,
     getQuotaHistory,
+    getBreakdown,
     exportData,
     onUsageUpdated,
     type DashboardData,
@@ -15,6 +16,7 @@
     type SessionUsage,
     type Insights,
     type QuotaSeries,
+    type Breakdown,
     type SourceId,
     type TokenBreakdown,
     type Range,
@@ -73,6 +75,25 @@
   let quota = $state<QuotaSeries[]>([]);
   let quotaKey = $state<string | null>(null);
   const quotaShown = $derived(quota.find((q) => q.key === quotaKey) ?? quota[0] ?? null);
+  // 어디에 썼나: subagent / skill / MCP / plugin / effort breakdown.
+  let breakdown = $state<Breakdown | null>(null);
+  let breakdownDays = $state(7);
+  let breakdownKind = $state("agent");
+  const BREAKDOWN_KINDS: { key: string; label: string; tip: string }[] = [
+    { key: "agent", label: "에이전트", tip: "메인 대화와 서브에이전트별" },
+    { key: "skill", label: "스킬", tip: "스킬이 실행된 요청 (Claude)" },
+    { key: "mcp", label: "MCP", tip: "MCP 서버를 쓴 요청 (Claude)" },
+    { key: "mcp_tool", label: "MCP 도구", tip: "MCP 서버·도구별 (Claude)" },
+    { key: "plugin", label: "플러그인", tip: "플러그인이 관여한 요청 (Claude)" },
+    { key: "effort", label: "effort", tip: "추론 effort별 · Codex는 작업 시간 포함" },
+  ];
+  const AGENT_NAMES: Record<string, string> = { main: "메인 대화", subagent: "서브에이전트" };
+  const breakdownRows = $derived.by(() => {
+    if (!breakdown) return [];
+    const rows = [...(breakdown.kinds[breakdownKind] ?? [])];
+    if (breakdownKind === "effort") rows.push(...(breakdown.kinds["speed"] ?? []).filter((r) => r.name !== "standard").map((r) => ({ ...r, name: `speed ${r.name}` })));
+    return rows.slice(0, 12);
+  });
 
   const t = theme();
 
@@ -103,12 +124,32 @@
     } catch (e) {
       console.error("insights failed", e);
     }
+    await loadBreakdown();
     try {
       quota = await getQuotaHistory();
       drawQuota();
     } catch (e) {
       console.error("quota history failed", e);
     }
+  }
+
+  async function loadBreakdown() {
+    try {
+      breakdown = await getBreakdown(breakdownDays);
+    } catch (e) {
+      console.error("breakdown failed", e);
+    }
+  }
+
+  function selectBreakdownDays(d: number) {
+    breakdownDays = d;
+    loadBreakdown();
+  }
+
+  function fmtMs(ms: number): string {
+    if (ms < 1000) return `${ms}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}초`;
+    return `${Math.floor(ms / 60_000)}분 ${Math.round((ms % 60_000) / 1000)}초`;
   }
 
   function drawQuota() {
@@ -535,7 +576,7 @@
       </div>
     </div>
     {#if sessions.length}
-      <div class="rows">
+      <div class="rows sess-rows">
         {#each sessions as s, i (s.source + s.session_id)}
           <div class="sess-row" style={`--accent:${t.sources[s.source] ?? "#8a8983"}`}>
             <span class="rank">{i + 1}</span>
@@ -675,6 +716,57 @@
       </div>
     </section>
   {/if}
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>어디에 썼나 <span class="muted">최근 {breakdownDays}일 · 이 기기 · 로그의 공식 귀속 필드 기준</span></h2>
+      <div class="seg mini" role="tablist" aria-label="기간">
+        {#each [7, 30] as d (d)}
+          <button role="tab" aria-selected={breakdownDays === d} class:active={breakdownDays === d} onclick={() => selectBreakdownDays(d)}>{d}일</button>
+        {/each}
+      </div>
+    </div>
+    <div class="seg mini kinds" role="tablist" aria-label="분류">
+      {#each BREAKDOWN_KINDS as k (k.key)}
+        <button role="tab" title={k.tip} aria-selected={breakdownKind === k.key} class:active={breakdownKind === k.key} onclick={() => (breakdownKind = k.key)}>{k.label}</button>
+      {/each}
+    </div>
+    {#if breakdownRows.length}
+      <div class="rows">
+        {#each breakdownRows as r (r.source + r.name)}
+          <div class="proj-row" style={`--accent:${t.sources[r.source]}`}>
+            <span class="r-name" title={`${SOURCE_LABELS[r.source]} · ${r.name}`}>
+              <span class="src-dot" title={SOURCE_LABELS[r.source]}></span>
+              {breakdownKind === "agent" ? (AGENT_NAMES[r.name] ?? r.name) : r.name}
+            </span>
+            <span class="bar">
+              <span class="bar-fill" style={`width:${Math.min(100, r.share * 100)}%;background:${t.sources[r.source]}`}></span>
+            </span>
+            <span class="r-num" title="해당 도구 비용 중 비율">{(r.share * 100).toFixed(r.share < 0.1 ? 1 : 0)}<span class="unit">%</span></span>
+            <span class="r-sub">{r.cost_usd === null ? LABEL_COST_NA : formatCost(r.cost_usd)} · {r.requests.toLocaleString()}회</span>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class="muted">이 기간에 기록된 항목이 없습니다.{breakdownKind !== "agent" && breakdownKind !== "effort" ? " (Claude Code만 이 정보를 남깁니다)" : ""}</p>
+    {/if}
+    {#if breakdownKind === "effort" && breakdown?.timings.length}
+      <div class="rows timing">
+        <div class="timing-head muted small">Codex 작업 시간 (작업 1건 = 요청 한 번부터 답이 끝날 때까지)</div>
+        {#each breakdown.timings.slice(0, 6) as tm (`${tm.model}/${tm.effort}`)}
+          <div class="proj-row">
+            <span class="r-name mono">{tm.model ?? "unknown"} · {tm.effort ?? "—"}</span>
+            <span class="r-sub">{tm.turns.toLocaleString()}건</span>
+            <span class="r-num">{fmtMs(tm.median_ms)}<span class="unit">중앙값</span></span>
+            <span class="r-sub">p90 {fmtMs(tm.p90_ms)}{tm.median_ttft_ms !== null ? ` · 첫 응답 ${fmtMs(tm.median_ttft_ms)}` : ""}</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if breakdownKind !== "agent"}
+      <p class="muted small">한 요청이 여러 항목(예: 스킬과 MCP)에 함께 잡힐 수 있어 합계가 100%를 넘을 수 있습니다.</p>
+    {/if}
+  </section>
 
   <section class="grid-2">
     <div class="panel">
@@ -840,6 +932,16 @@
 <style>
   .chart-wrap.hidden {
     display: none;
+  }
+  .seg.kinds {
+    margin: 0 0 0.6rem;
+    flex-wrap: wrap;
+  }
+  .rows.timing {
+    margin-top: 0.8rem;
+  }
+  .timing-head {
+    margin-bottom: 0.2rem;
   }
   /* ---------- Shell ---------- */
   .dashboard {
@@ -1247,11 +1349,35 @@
     border-radius: 10px;
     font-size: 0.86rem;
   }
-  .row4 { grid-template-columns: 1fr auto auto auto; }
+  /* Lists define the columns once; each row takes them via subgrid, so the
+     auto columns (numbers, costs) line up across rows of any text width. */
+  .rows:has(> .row4) { display: grid; grid-template-columns: 1fr auto auto auto; }
+  .rows:has(> .proj-row) { display: grid; grid-template-columns: minmax(7rem, 1.3fr) 3fr auto auto; }
+  .rows:has(> .mc-row) { display: grid; grid-template-columns: minmax(9rem, 1.4fr) 3fr auto 3.2rem; }
+  .rows:has(> .row4, > .proj-row, > .mc-row) {
+    column-gap: 0.9rem;
+    row-gap: 2px;
+  }
+  .rows:has(> .row4, > .proj-row, > .mc-row) > * {
+    grid-column: 1 / -1;
+  }
+  .rows > .row4,
+  .rows > .proj-row,
+  .rows > .mc-row {
+    grid-template-columns: subgrid;
+  }
+  /* One grid for the whole list; rows inherit its tracks (subgrid), so the
+     time/token/cost columns line up whatever each row's text width is. */
+  .sess-rows {
+    display: grid;
+    grid-template-columns: 1.4rem minmax(6rem, 1.2fr) minmax(8rem, 1.2fr) auto auto auto;
+    column-gap: 0.9rem;
+    row-gap: 2px;
+  }
   .sess-row {
     display: grid;
-    grid-template-columns: 1.4rem minmax(6rem, 1.2fr) minmax(8rem, 1.2fr) auto auto 5rem;
-    gap: 0.9rem;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
     padding: 0.42rem 0.55rem;
     border-radius: 10px;
@@ -1334,14 +1460,13 @@
     cursor: help;
     white-space: nowrap;
   }
-  .proj-row { grid-template-columns: minmax(7rem, 1.3fr) 3fr auto auto; }
-  .mc-row { grid-template-columns: minmax(9rem, 1.4fr) 3fr auto 3.2rem; }
   .row4:hover,
   .proj-row:hover,
   .mc-row:hover {
     background: color-mix(in srgb, currentColor 5%, transparent);
   }
   .r-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

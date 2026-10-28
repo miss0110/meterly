@@ -310,6 +310,36 @@ export interface QuotaSeries {
 
 export const getQuotaHistory = () => invoke<QuotaSeries[]>("get_quota_history");
 
+/** One row of the "어디에 썼나" breakdown (backend `Engine::breakdown`). */
+export interface BreakdownRow {
+  source: SourceId;
+  name: string;
+  requests: number;
+  tokens: number;
+  cost_usd: number | null;
+  /** 0..1 of the source's cost over the range (tokens when no cost). */
+  share: number;
+}
+
+/** Codex turn latency for one (model, effort). */
+export interface TimingRow {
+  model: string | null;
+  effort: string | null;
+  turns: number;
+  median_ms: number;
+  p90_ms: number;
+  median_ttft_ms: number | null;
+}
+
+export interface Breakdown {
+  days: number;
+  /** "agent" | "skill" | "plugin" | "mcp" | "mcp_tool" | "effort" | "speed" → rows. */
+  kinds: Record<string, BreakdownRow[]>;
+  timings: TimingRow[];
+}
+
+export const getBreakdown = (days = 7) => invoke<Breakdown>("get_breakdown", { days });
+
 /** day: YYYY-MM-DD local (default today); highest cost first. */
 export const getSessions = (day?: string, limit = 5) =>
   invoke<SessionUsage[]>("get_sessions", { day: day ?? null, limit });

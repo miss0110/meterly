@@ -411,6 +411,12 @@ impl Engine {
                             |b| b.date,
                             |b| b.total,
                         );
+                        self.cache.attribution_claude.clear();
+                        aggregate::ingest_attribution(
+                            &mut self.cache.attribution_claude,
+                            &outcome.events,
+                            aggregate::attribution_window_start(today),
+                        );
                         self.cache.sessions_claude.clear();
                         aggregate::ingest_sessions(
                             &mut self.cache.sessions_claude,
@@ -432,15 +438,27 @@ impl Engine {
                     }
                 }
                 SourceId::Codex => {
+                    // One-time rescan so Codex history carries effort/subagent
+                    // tags (they ride on parser state the old cursors lack).
+                    if !self.cache.codex_tags_backfilled {
+                        self.cache.codex_cursors = SourceCursors::default();
+                        self.cache.codex_tags_backfilled = true;
+                    }
                     let mut outcome = rt.source.scan(&self.cache.codex_cursors.clone());
                     if outcome.needs_rebuild {
                         // Truncation backstop: discard codex state, rescan
                         // once from scratch (always-correct recovery).
                         self.cache.codex_cursors = SourceCursors::default();
+                        outcome = rt.source.scan(&SourceCursors::default());
+                    }
+                    if self.cache.codex_cursors.0.is_empty() {
+                        // Full scan: replace everything additive.
                         self.cache.daily_codex.clear();
                         self.cache.hourly_codex.clear();
                         self.cache.sessions_codex.clear();
-                        outcome = rt.source.scan(&SourceCursors::default());
+                        self.cache.attribution_codex.clear();
+                        self.cache.turn_timings.clear();
+                        self.cache.recent_events.retain(|e| e.source != SourceId::Codex);
                     }
                     aggregate::ingest(&mut self.cache.daily_codex, &outcome.events, window_start);
                     aggregate::ingest_hourly(
@@ -453,6 +471,12 @@ impl Engine {
                         &outcome.events,
                         aggregate::session_window_start(today),
                     );
+                    aggregate::ingest_attribution(
+                        &mut self.cache.attribution_codex,
+                        &outcome.events,
+                        aggregate::attribution_window_start(today),
+                    );
+                    self.cache.turn_timings.extend(outcome.turn_timings.iter().cloned());
                     for (at, rl) in &outcome.rate_samples {
                         let wins = crate::pace::windows(rt.id.as_str(), rl, *at);
                         crate::quota::record(&mut self.cache.quota_history, &wins, *at);
@@ -485,6 +509,10 @@ impl Engine {
         let session_start = aggregate::session_window_start(today);
         aggregate::prune_sessions(&mut self.cache.sessions_claude, session_start);
         aggregate::prune_sessions(&mut self.cache.sessions_codex, session_start);
+        let attribution_start = aggregate::attribution_window_start(today);
+        self.cache.attribution_codex.retain(|b| b.date >= attribution_start);
+        let timing_cutoff = Utc::now() - chrono::Duration::days(aggregate::ATTRIBUTION_DAYS);
+        self.cache.turn_timings.retain(|t| t.at >= timing_cutoff);
 
         // Real Claude /usage via the `claude` CLI — throttled (shell-out is
         // ~seconds). Keep the last good reading on failure; only bump the
@@ -1016,6 +1044,39 @@ pub struct HeatmapCell {
     pub total: u64,
 }
 
+/// One row of the "어디에 썼나" breakdown.
+#[derive(Debug, Clone, Serialize)]
+pub struct BreakdownRow {
+    pub source: SourceId,
+    pub name: String,
+    pub requests: u64,
+    pub tokens: u64,
+    pub cost_usd: Option<f64>,
+    /// Share of the source's cost over the range (tokens when no cost).
+    pub share: f64,
+}
+
+/// Codex turn latency for one (model, effort).
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingRow {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub turns: u64,
+    pub median_ms: u64,
+    pub p90_ms: u64,
+    pub median_ttft_ms: Option<u64>,
+}
+
+/// Where the tokens went over the last `days` (this device): per subagent,
+/// skill, plugin, MCP server/tool, effort and speed, plus Codex turn timing.
+#[derive(Debug, Clone, Serialize)]
+pub struct Breakdown {
+    pub days: i64,
+    /// kind → rows, highest cost first. Kinds as in `AttributionBucket`.
+    pub kinds: std::collections::BTreeMap<String, Vec<BreakdownRow>>,
+    pub timings: Vec<TimingRow>,
+}
+
 /// Waste-pattern insights over the session-detail window (this device).
 #[derive(Debug, Clone, Serialize)]
 pub struct Insights {
@@ -1187,6 +1248,88 @@ impl Engine {
 
     /// Waste patterns over the last `days` (≤ the session-detail retention):
     /// big contexts and idle cache rebuilds, overall and per session.
+    pub fn breakdown(&self, days: i64) -> Breakdown {
+        let days = days.clamp(1, aggregate::ATTRIBUTION_DAYS);
+        let from = Local::now().date_naive() - chrono::Duration::days(days - 1);
+        let rows: Vec<&aggregate::AttributionBucket> = self
+            .cache
+            .attribution_claude
+            .iter()
+            .chain(self.cache.attribution_codex.iter())
+            .filter(|b| b.date >= from)
+            .collect();
+        // Per-source denominators: the "agent" kind covers every request once.
+        let mut src_cost: HashMap<SourceId, f64> = HashMap::new();
+        let mut src_tokens: HashMap<SourceId, u64> = HashMap::new();
+        for b in rows.iter().filter(|b| b.kind == "agent") {
+            *src_cost.entry(b.source).or_default() += b.cost_usd().unwrap_or(0.0);
+            *src_tokens.entry(b.source).or_default() += b.total();
+        }
+        let mut grouped: HashMap<(String, SourceId, String), (u64, u64, Option<f64>)> = HashMap::new();
+        for b in &rows {
+            let e = grouped
+                .entry((b.kind.clone(), b.source, b.name.clone()))
+                .or_insert((0, 0, None));
+            e.0 += b.requests;
+            e.1 += b.total();
+            if let Some(c) = b.cost_usd() {
+                *e.2.get_or_insert(0.0) += c;
+            }
+        }
+        let mut kinds: std::collections::BTreeMap<String, Vec<BreakdownRow>> = Default::default();
+        for ((kind, source, name), (requests, tokens, cost)) in grouped {
+            let total_cost = src_cost.get(&source).copied().unwrap_or(0.0);
+            let share = match cost {
+                Some(c) if total_cost > 0.0 => c / total_cost,
+                _ => tokens as f64 / src_tokens.get(&source).copied().unwrap_or(0).max(1) as f64,
+            };
+            kinds.entry(kind).or_default().push(BreakdownRow {
+                source,
+                name,
+                requests,
+                tokens,
+                cost_usd: cost,
+                share,
+            });
+        }
+        for list in kinds.values_mut() {
+            list.sort_by(|a, b| {
+                b.cost_usd
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.cost_usd.unwrap_or(0.0))
+                    .then(b.tokens.cmp(&a.tokens))
+            });
+        }
+        let cutoff = Utc::now() - chrono::Duration::days(days);
+        let mut by_turn: HashMap<(Option<String>, Option<String>), (Vec<u64>, Vec<u64>)> =
+            HashMap::new();
+        for t in self.cache.turn_timings.iter().filter(|t| t.at >= cutoff) {
+            let e = by_turn.entry((t.model.clone(), t.effort.clone())).or_default();
+            e.0.push(t.duration_ms);
+            if let Some(f) = t.ttft_ms {
+                e.1.push(f);
+            }
+        }
+        let pct = |v: &mut Vec<u64>, q: f64| -> u64 {
+            v.sort_unstable();
+            v[((v.len() - 1) as f64 * q).round() as usize]
+        };
+        let mut timings: Vec<TimingRow> = by_turn
+            .into_iter()
+            .filter(|(_, (d, _))| !d.is_empty())
+            .map(|((model, effort), (mut d, mut f))| TimingRow {
+                model,
+                effort,
+                turns: d.len() as u64,
+                median_ms: pct(&mut d, 0.5),
+                p90_ms: pct(&mut d, 0.9),
+                median_ttft_ms: (!f.is_empty()).then(|| pct(&mut f, 0.5)),
+            })
+            .collect();
+        timings.sort_by(|a, b| b.turns.cmp(&a.turns));
+        Breakdown { days, kinds, timings }
+    }
+
     pub fn insights(&self, days: i64) -> Insights {
         use crate::aggregate::{BIG_CONTEXT_TOKENS, IDLE_REBUILD_MIN_GAP, SESSION_RETENTION_DAYS};
         let days = days.clamp(1, SESSION_RETENTION_DAYS);

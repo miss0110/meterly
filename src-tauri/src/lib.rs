@@ -418,6 +418,7 @@ pub fn run() {
             commands::get_sessions,
             commands::get_insights,
             commands::get_quota_history,
+            commands::get_breakdown,
             commands::export_data,
             commands::get_devices,
             commands::get_settings,

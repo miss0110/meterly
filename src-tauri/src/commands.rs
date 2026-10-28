@@ -52,6 +52,15 @@ pub fn get_insights(app: AppHandle, days: Option<i64>) -> Insights {
     engine.insights(days.unwrap_or(7))
 }
 
+/// Where the tokens went over the last `days` (default 7): subagents,
+/// skills, plugins, MCP servers/tools, effort, speed; Codex turn timing.
+#[tauri::command(async)]
+pub fn get_breakdown(app: AppHandle, days: Option<i64>) -> crate::scheduler::Breakdown {
+    let state = app.state::<AppState>();
+    let engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    engine.breakdown(days.unwrap_or(7))
+}
+
 /// Plan-limit readings per gauge, grouped into windows (dashboard 한도 기록).
 #[tauri::command(async)]
 pub fn get_quota_history(app: AppHandle) -> Vec<crate::quota::QuotaSeries> {

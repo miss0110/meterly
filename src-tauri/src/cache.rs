@@ -74,6 +74,18 @@ pub struct CacheV1 {
     /// Plan-limit readings over time (quota.rs) — the dashboard's 한도 기록.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_history: Vec<crate::quota::QuotaPoint>,
+    /// Who/what spent the tokens (aggregate::AttributionBucket), last
+    /// ATTRIBUTION_DAYS. Same replace (Claude) / additive (Codex) split.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribution_claude: Vec<crate::aggregate::AttributionBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribution_codex: Vec<crate::aggregate::AttributionBucket>,
+    /// Finished Codex turns (latency per model/effort), last ATTRIBUTION_DAYS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_timings: Vec<crate::sources::codex::TurnTiming>,
+    /// Codex was rescanned once so its history carries effort/subagent tags.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_tags_backfilled: bool,
     /// Codex's past readings were read back from its logs (one-time).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quota_backfilled: bool,
