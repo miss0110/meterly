@@ -134,6 +134,20 @@ pub fn cache_savings_usd(model: &str, cache_read_tokens: u64) -> Option<f64> {
     Some(cache_read_tokens as f64 * per_tok)
 }
 
+/// Extra USD a request pays when its cached prefix has expired and is written
+/// again instead of read: `tokens * (write rate - read rate)`. The 1-hour
+/// cache writes at 2x the input rate (the table's write column is the
+/// 5-minute 1.25x rate). `None` for unknown models.
+pub fn cache_rebuild_usd(model: &str, tokens: u64, one_hour: bool) -> Option<f64> {
+    let price = price_for(model)?;
+    let write = if one_hour {
+        price.input_per_mtok * 2.0
+    } else {
+        price.cache_write_per_mtok
+    };
+    Some(tokens as f64 * (write - price.cache_read_per_mtok).max(0.0) / 1_000_000.0)
+}
+
 /// Cost in USD for the four disjoint token slots of one event or bucket.
 /// Unknown model → `None` (UI "N/A").
 pub fn cost_usd(

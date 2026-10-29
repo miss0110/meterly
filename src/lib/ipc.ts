@@ -74,6 +74,20 @@ export interface SourceSummary {
   limits_origin: "usage" | "estimate" | "live" | null;
   /** When that reading was taken (null for the estimate). */
   limits_as_of: string | null;
+  /** Warm prompt caches of this machine's main Claude sessions (Claude only). */
+  cache_timers: CacheTimer[];
+}
+
+/** A Claude session's prompt cache: when it lapses and what rebuilding costs. */
+export interface CacheTimer {
+  session_id: string;
+  project: string | null;
+  model: string | null;
+  last_at: string;
+  expires_at: string;
+  ttl_minutes: number;
+  context_tokens: number;
+  rebuild_usd: number | null;
 }
 
 /** Forecast for one plan window (backend `pace.rs`). */

@@ -101,6 +101,9 @@ pub struct SourceSummary {
     pub limits_origin: Option<&'static str>,
     /// When that reading was taken (None for the estimate, computed now).
     pub limits_as_of: Option<chrono::DateTime<Utc>>,
+    /// Warm prompt caches of this machine's main Claude sessions (Claude
+    /// only; OpenAI caches carry no write charge to lose).
+    pub cache_timers: Vec<aggregate::CacheTimer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -838,6 +841,12 @@ impl Engine {
                     pace: Vec::new(),
                     limits_origin,
                     limits_as_of,
+                    cache_timers: match rt.id {
+                        SourceId::ClaudeCode => {
+                            aggregate::cache_timers(&self.cache.recent_events, now)
+                        }
+                        SourceId::Codex => Vec::new(),
+                    },
                 }
             })
             .collect();
@@ -2267,6 +2276,7 @@ mod tests {
             pace: vec![],
             limits_origin: None,
             limits_as_of: None,
+            cache_timers: Vec::new(),
         }
     }
 

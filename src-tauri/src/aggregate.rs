@@ -321,6 +321,88 @@ pub const IDLE_REBUILD_MIN_GAP: i64 = 5; // minutes
 /// Only contexts at least this big count as a costly rebuild.
 pub const IDLE_REBUILD_MIN_CONTEXT: u64 = 100_000;
 
+/// Show a session's cache countdown only when letting it lapse costs at least
+/// this much to rebuild (tiny contexts are noise in the popover).
+pub const CACHE_TIMER_MIN_USD: f64 = 0.05;
+/// How many live caches the popover lists.
+pub const CACHE_TIMER_LIMIT: usize = 2;
+
+/// A main Claude session whose prompt cache is still warm: when it expires and
+/// what the next request would pay extra to write it again. Local popover
+/// only (project is a folder name) — never synced or reported.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CacheTimer {
+    pub session_id: String,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub last_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub ttl_minutes: i64,
+    /// Prompt tokens of the last request (input + cache read + cache write).
+    pub context_tokens: u64,
+    pub rebuild_usd: Option<f64>,
+}
+
+/// Warm caches of main (non-subagent) Claude sessions, costliest rebuild
+/// first. Each request re-reads and so refreshes the cache, so it expires one
+/// TTL after the session's last request; the TTL is the one the session last
+/// wrote with ("1h" for Claude Code's main loop today, else 5 minutes).
+pub fn cache_timers(events: &[UsageEvent], now: DateTime<Utc>) -> Vec<CacheTimer> {
+    let mut last: HashMap<&str, &UsageEvent> = HashMap::new();
+    let mut ttl: HashMap<&str, (DateTime<Utc>, bool)> = HashMap::new();
+    for e in events {
+        if e.source != SourceId::ClaudeCode || e.tags.agent.is_some() {
+            continue;
+        }
+        let sid = e.session_id.as_str();
+        if last.get(sid).map_or(true, |p| e.timestamp >= p.timestamp) {
+            last.insert(sid, e);
+        }
+        if let Some(t) = e.tags.cache_ttl.as_deref() {
+            if ttl.get(sid).map_or(true, |(at, _)| e.timestamp >= *at) {
+                ttl.insert(sid, (e.timestamp, t == "1h"));
+            }
+        }
+    }
+    let mut out: Vec<CacheTimer> = last
+        .into_iter()
+        .filter_map(|(sid, e)| {
+            let one_hour = ttl.get(sid).is_some_and(|(_, h)| *h);
+            let ttl_minutes = if one_hour { 60 } else { 5 };
+            let expires_at = e.timestamp + Duration::minutes(ttl_minutes);
+            if expires_at <= now {
+                return None;
+            }
+            let context = e.input_tokens + e.cache_read_tokens + e.cache_creation_tokens;
+            let rebuild_usd = e
+                .model
+                .as_deref()
+                .and_then(|m| pricing::cache_rebuild_usd(m, context, one_hour));
+            if rebuild_usd.is_some_and(|u| u < CACHE_TIMER_MIN_USD) {
+                return None;
+            }
+            Some(CacheTimer {
+                session_id: sid.to_string(),
+                project: e.project.clone(),
+                model: e.model.clone(),
+                last_at: e.timestamp,
+                expires_at,
+                ttl_minutes,
+                context_tokens: context,
+                rebuild_usd,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.rebuild_usd
+            .unwrap_or(0.0)
+            .total_cmp(&a.rebuild_usd.unwrap_or(0.0))
+            .then(a.expires_at.cmp(&b.expires_at))
+    });
+    out.truncate(CACHE_TIMER_LIMIT);
+    out
+}
+
 /// Days of per-session detail kept locally — the "가장 비싼 세션" list. Small
 /// (a few hundred rows) and never synced or reported.
 pub const SESSION_RETENTION_DAYS: i64 = 7;
@@ -608,6 +690,49 @@ mod tests {
     }
 
     #[test]
+    fn cache_timers_track_the_last_main_request_per_session() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 29, 12, 0, 0).unwrap();
+        let mk = |sid: &str, mins_ago: i64, read: u64, ttl: Option<&str>, agent: Option<&str>| {
+            UsageEvent {
+                source: SourceId::ClaudeCode,
+                session_id: sid.into(),
+                dedup_key: None,
+                timestamp: now - Duration::minutes(mins_ago),
+                model: Some("claude-opus-5-5".into()),
+                project: Some("p".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: read,
+                cache_creation_tokens: 0,
+                tags: crate::model::EventTags {
+                    cache_ttl: ttl.map(Into::into),
+                    agent: agent.map(Into::into),
+                    ..Default::default()
+                },
+            }
+        };
+        let events = vec![
+            // Wrote with 1h, last read 20 min ago → 40 min left.
+            mk("a", 50, 100_000, Some("1h"), None),
+            mk("a", 20, 200_000, None, None),
+            // Subagent traffic never extends or creates a timer.
+            mk("a", 1, 900_000, Some("5m"), Some("Explore")),
+            // 5-minute cache, 10 min idle → already expired.
+            mk("b", 10, 500_000, Some("5m"), None),
+            // Tiny context → under the min rebuild cost.
+            mk("c", 1, 1_000, Some("1h"), None),
+        ];
+        let t = cache_timers(&events, now);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].session_id, "a");
+        assert_eq!(t[0].ttl_minutes, 60);
+        assert_eq!(t[0].expires_at, now + Duration::minutes(40));
+        assert_eq!(t[0].context_tokens, 200_000);
+        // opus 5.5: 1h write $10/M − read $0.50/M = $9.5/M × 0.2M.
+        assert!((t[0].rebuild_usd.unwrap() - 1.9).abs() < 1e-9);
+    }
+
+    #[test]
     fn attribution_counts_each_tag_and_main_by_default() {
         let at = Local.with_ymd_and_hms(2026, 10, 21, 10, 0, 0).unwrap().with_timezone(&Utc);
         let mk = |tags: crate::model::EventTags, input: u64| UsageEvent {
@@ -846,6 +971,26 @@ mod tests {
 
     /// Live check: attribution from the real Claude + Codex logs (last 7 days).
     /// `cargo test --lib live_attribution_breakdown -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_cache_timers() {
+        use crate::sources::{SourceCursors, UsageSource};
+        let home = dirs::home_dir().unwrap();
+        let mut claude = crate::sources::claude_code::ClaudeCodeSource::new(home.join(".claude/projects"));
+        let events = claude.scan(&SourceCursors::default()).events;
+        for t in cache_timers(&events, Utc::now()) {
+            println!(
+                "{:<20} {:<18} ttl {}m  expires {}  ctx {}  ${:.2}",
+                t.project.unwrap_or_default(),
+                t.model.unwrap_or_default(),
+                t.ttl_minutes,
+                t.expires_at.with_timezone(&Local).format("%H:%M:%S"),
+                t.context_tokens,
+                t.rebuild_usd.unwrap_or(0.0)
+            );
+        }
+    }
+
     #[test]
     #[ignore]
     fn live_attribution_breakdown() {

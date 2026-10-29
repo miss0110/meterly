@@ -19,6 +19,7 @@
     type DevicesData,
     type DeviceSummary,
     type TokenBreakdown,
+    type CacheTimer,
   } from "../ipc";
   import {
     formatTokens,
@@ -93,6 +94,27 @@
       title: `${ORIGIN_LABEL[src.limits_origin]}에서 ${formatClock(at)}에 읽은 값`,
       stale: mins >= STALE_MINUTES,
     };
+  }
+
+  // Prompt-cache countdown: a main Claude session's cache lapses one TTL after
+  // its last request; past that, the next request writes it all again.
+  const CACHE_SOON_MINUTES = 10;
+  function liveCaches(src: SourceSummary): (CacheTimer & { left: number })[] {
+    return (src.cache_timers ?? [])
+      .map((c) => ({ ...c, left: (new Date(c.expires_at).getTime() - now) / 60_000 }))
+      .filter((c) => c.left > 0);
+  }
+  function cacheLeft(mins: number): string {
+    return mins < 1 ? "곧 만료" : `${Math.ceil(mins)}분 남음`;
+  }
+  function cacheTitle(c: CacheTimer): string {
+    const cost = c.rebuild_usd === null ? "" : ` 약 ${formatCost(c.rebuild_usd)}를 더 씁니다`;
+    return (
+      `마지막 요청 ${formatClock(new Date(c.last_at))} · ${c.ttl_minutes}분 캐시 · ` +
+      `컨텍스트 ${formatTokens(c.context_tokens)} tok\n` +
+      `만료 뒤 다음 요청은 캐시를 다시 써서${cost || " 비용이 더 듭니다"} (API 정가 환산).\n` +
+      `로그는 3분마다 읽어서 실제보다 조금 일찍 끝나 보일 수 있어요.`
+    );
   }
 
   function loadDevices() {
@@ -507,6 +529,20 @@
               {/if}
             {/if}
           </div>
+          {#if isLocalView && liveCaches(s).length}
+            <div class="caches">
+              {#each liveCaches(s) as c (c.session_id)}
+                <div class="cache-row" class:soon={c.left <= CACHE_SOON_MINUTES} title={cacheTitle(c)}>
+                  <span class="cache-k">캐시</span>
+                  <span class="cache-name">{c.project ?? "세션"}</span>
+                  <span class="cache-left">{cacheLeft(c.left)}</span>
+                  <span class="cache-cost"
+                    >{c.rebuild_usd === null ? "" : `놓치면 +${formatCost(c.rebuild_usd)}`}</span
+                  >
+                </div>
+              {/each}
+            </div>
+          {/if}
           {#if healthNote(s)}
             <div class="row"><span class="muted small">{healthNote(s)}</span></div>
           {/if}
@@ -786,6 +822,42 @@
     display: flex;
     align-items: center;
     gap: 0.45rem;
+  }
+  .caches {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    column-gap: 0.55rem;
+    row-gap: 2px;
+    font-size: 0.7rem;
+    padding: 0 0.15rem;
+  }
+  .cache-row {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    align-items: center;
+  }
+  .cache-k {
+    opacity: 0.55;
+  }
+  .cache-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cache-left,
+  .cache-cost {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .cache-cost {
+    opacity: 0.6;
+  }
+  .cache-row.soon .cache-left {
+    color: #d68a00;
+    font-weight: 700;
   }
   .as-of {
     font-size: 0.66rem;
