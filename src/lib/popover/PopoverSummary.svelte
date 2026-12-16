@@ -412,7 +412,7 @@
           <span class="name"><span class="dot"></span>{s.display_name}</span>
           <div class="headline">
             {#if healthError(s)}
-              <span class="warn" title={healthError(s)}>{LABEL_READ_ERROR}</span>
+              <span class="read-error" title={healthError(s)}>{LABEL_READ_ERROR}</span>
             {:else}
               <span
                 class="tokens"
@@ -486,54 +486,60 @@
             {:else}
               {@const uv = usageView(s.rate_limit, s.id)}
               {#if uv}
-                <div class="usage">
-                  <span class="lim-head"
-                    ><b class="badge live">{uv.badge}</b>{#if asOf(s)}{@const a = asOf(s)!}<span
-                        class="as-of"
-                        class:stale={a.stale}
-                        title={a.title}>{a.text}</span
-                      >{/if}</span
-                  >
+                {@const a = asOf(s)}
+                <div class="usage" class:old={a?.stale}>
+                  <span class="lim-head">
+                    {#if a?.stale}
+                      <b class="badge warn">지난 값</b>
+                    {:else}
+                      <b class="badge live">{uv.badge}</b>
+                    {/if}
+                    {#if a}
+                      <span class="as-of" class:stale={a.stale} title={a.title}>{a.text}</span>
+                    {/if}
+                  </span>
                   {#each uv.rows as r}
                     {@const shown = pctMode === "remaining" ? Math.max(0, 100 - r.percent) : r.percent}
+                    {@const pc = paceOf(s, r.key)}
                     <!-- warn/crit always key on USED percent, whatever is shown. -->
                     <div class="uwin" class:warn={r.percent >= 70} class:crit={r.percent >= 90}>
                       <span class="uwin-label" title={r.label}>{r.label}</span>
                       <span class="meter">
                         <span class="fill" style={`width:${Math.min(100, shown)}%`}></span>
                       </span>
-                      <span class="uwin-meta">
-                        <span class="uwin-pct">
-                          {shown.toFixed(0)}%{pctMode === "remaining" ? " 남음" : ""}
-                        </span>
-                        {#if r.reset}
-                          <span class="reset" title={`리셋 ${r.reset}`}>
-                            {r.resetAt && r.resetAt.getTime() > now
-                              ? `${formatCountdown(r.resetAt, now)} 리셋`
-                              : `리셋 ${r.reset}`}
-                          </span>
-                        {/if}
+                      <span class="uwin-pct">
+                        {shown.toFixed(0)}%{pctMode === "remaining" ? " 남음" : ""}
                       </span>
-                      {#if paceOf(s, r.key)}
-                        {@const pc = paceOf(s, r.key)!}
-                        <span class="pace {pc.status}" title={paceTitle(pc)}>{paceText(pc)}</span>
+                      {#if pc || r.reset}
+                        <span class="uwin-sub">
+                          {#if pc}
+                            <span class="pace {pc.status}" title={paceTitle(pc)}>{paceText(pc)}</span>
+                          {/if}
+                          {#if r.reset}
+                            <span class="reset" title={`리셋 ${r.reset}`}>
+                              {r.resetAt && r.resetAt.getTime() > now
+                                ? `${formatCountdown(r.resetAt, now)} 리셋`
+                                : `리셋 ${r.reset}`}
+                            </span>
+                          {/if}
+                        </span>
                       {/if}
                     </div>
                   {/each}
                 </div>
               {/if}
-              {#if s.auth === "stale"}
+              {#if s.auth === "stale" || (s.id === "claude_code" && asOf(s)?.stale)}
                 <span class="muted small login-hint">
-                  로그인이 만료됐을 수 있어요 · 다시 로그인하면 실제 한도가 표시됩니다
+                  로그인이 풀렸을 수 있어요 · 터미널에서 {loginCmd(s.id)} 하면 다시 갱신돼요
                 </span>
               {/if}
             {/if}
           </div>
           {#if isLocalView && liveCaches(s).length}
             <div class="caches">
-              {#each liveCaches(s) as c (c.session_id)}
+              {#each liveCaches(s) as c, i (c.session_id)}
                 <div class="cache-row" class:soon={c.left <= CACHE_SOON_MINUTES} title={cacheTitle(c)}>
-                  <span class="cache-k">캐시</span>
+                  <span class="cache-k">{i === 0 ? "캐시" : ""}</span>
                   <span class="cache-name">{c.project ?? "세션"}</span>
                   <span class="cache-left">{cacheLeft(c.left)}</span>
                   <span class="cache-cost"
@@ -658,6 +664,10 @@
 
   /* ---------- Provider card ---------- */
   .source {
+    /* Shared label column: gauges and cache rows start on the same line in
+       every card, however long a label is. */
+    --label-col: 3.7rem;
+    --col-gap: 0.6rem;
     position: relative;
     border-radius: 18px;
     padding: 0.85rem 0.95rem 0.9rem;
@@ -792,7 +802,6 @@
     align-items: center;
     gap: 6px;
     font-size: 0.76rem;
-    padding: 0 0.15rem;
   }
   .cost-k {
     opacity: 0.55;
@@ -816,7 +825,7 @@
   .limits {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 0.6rem;
   }
   .lim-head {
     display: flex;
@@ -825,11 +834,12 @@
   }
   .caches {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
-    column-gap: 0.55rem;
-    row-gap: 2px;
+    grid-template-columns: var(--label-col) minmax(0, 1fr) auto auto;
+    column-gap: var(--col-gap);
+    row-gap: 3px;
     font-size: 0.7rem;
-    padding: 0 0.15rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
   }
   .cache-row {
     display: grid;
@@ -838,7 +848,9 @@
     align-items: center;
   }
   .cache-k {
-    opacity: 0.55;
+    font-size: 0.76rem;
+    font-weight: 600;
+    opacity: 0.8;
   }
   .cache-name {
     min-width: 0;
@@ -860,6 +872,7 @@
     font-weight: 700;
   }
   .as-of {
+    margin-left: auto;
     font-size: 0.66rem;
     opacity: 0.6;
   }
@@ -920,22 +933,28 @@
     width: 100%;
     margin-top: 2px;
   }
+  /* label | gauge | percent, with forecast and reset tucked under the gauge.
+     Fixed side columns keep every gauge the same length. */
   .uwin {
-    display: flex;
+    display: grid;
+    grid-template-columns: var(--label-col) minmax(0, 1fr) 4.2rem;
+    column-gap: var(--col-gap);
+    row-gap: 3px;
     align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    row-gap: 2px;
   }
   .uwin-label {
-    flex: 0 0 auto;
-    min-width: 3.4em;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 0.76rem;
     font-weight: 600;
     opacity: 0.8;
   }
+  .usage.old .uwin {
+    opacity: 0.6;
+  }
   .meter {
-    flex: 1 1 60px;
     height: 8px;
     border-radius: 999px;
     background: color-mix(in srgb, currentColor 10%, transparent);
@@ -953,19 +972,22 @@
     box-shadow: 0 0 10px color-mix(in srgb, var(--accent, #4f8ef7) 55%, transparent);
     transition: width 0.4s ease;
   }
-  .uwin-meta {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: baseline;
-    gap: 7px;
-    white-space: nowrap;
-  }
   .uwin-pct {
     font-variant-numeric: tabular-nums;
     font-size: 0.8rem;
     font-weight: 700;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .uwin-sub {
+    grid-column: 2 / -1;
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    white-space: nowrap;
   }
   .reset {
+    margin-left: auto;
     font-size: 0.68rem;
     opacity: 0.5;
   }
@@ -979,10 +1001,8 @@
     box-shadow: 0 0 10px color-mix(in srgb, #e0524f 60%, transparent);
   }
   .uwin.warn .uwin-pct { color: #e0a83a; }
-  /* Forecast line under a gauge: full row width, quiet unless it matters. */
+  /* Forecast under a gauge: quiet unless it matters. */
   .pace {
-    flex: 1 0 100%;
-    padding-left: calc(3.4em + 10px);
     font-size: 0.68rem;
     opacity: 0.55;
   }
@@ -1055,7 +1075,7 @@
     align-items: center;
     gap: 0.5rem;
   }
-  .warn {
+  .read-error {
     color: #c47912;
     font-weight: 600;
     font-size: 0.85rem;
